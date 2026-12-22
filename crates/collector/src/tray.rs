@@ -2,7 +2,6 @@
 
 use crate::gfx::{self, Canvas, Gfx};
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -34,13 +33,13 @@ pub struct MenuState {
 }
 
 impl Tray {
-    pub fn new(hwnd: HWND, gfx: &Gfx) -> Tray {
+    pub fn new(hwnd: HWND) -> Tray {
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }.max(96);
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
         Tray {
             hwnd,
-            icon_awake: make_icon(gfx, size, true).unwrap_or_default(),
-            icon_sleep: make_icon(gfx, size, false).unwrap_or_default(),
+            icon_awake: load_ico(ICON_AWAKE, size).unwrap_or_default(),
+            icon_sleep: load_ico(ICON_SLEEP, size).unwrap_or_default(),
             added: false,
             showing_awake: None,
         }
@@ -95,14 +94,12 @@ impl Tray {
                 let _ = AppendMenuW(menu, flags, id, windows::core::PCWSTR(wtext.as_ptr()));
             };
             item(cmd::PAUSE, if st.paused { "Продовжити запис" } else { "Поставити запис на паузу" }, false);
-            item(cmd::WIDGET, if st.widget_visible { "Сховати віджет" } else { "Показати віджет" }, false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             item(cmd::SUMMARY, "Підсумок дня в консолі", false);
             item(cmd::FOLDER, "Відкрити папку даних", false);
             item(cmd::RELOAD, "Перечитати налаштування й правила", false);
-            item(cmd::AUTOSTART, "Запускати разом з Windows", st.autostart);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            item(cmd::EXIT, "Вийти", false);
+            item(cmd::EXIT, "Вийти й зупинити запис", false);
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -133,26 +130,97 @@ impl Drop for Tray {
     }
 }
 
-/// Іконка з кота з дизайну.
-fn make_icon(gfx: &Gfx, size: i32, awake: bool) -> windows::core::Result<HICON> {
-    let canvas = Canvas::new(gfx, size, size, 96.0)?;
-    unsafe {
-        let rt = &canvas.rt;
-        rt.BeginDraw();
-        rt.Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        // Полотно кота 76×64; беремо область 4..72 × 2..66 (квадрат 68×64).
-        let s = size as f32 / 68.0;
-        gfx::draw_cat(gfx, rt, gfx::matrix(s, -4.0 * s, (size as f32 - 64.0 * s) / 2.0 - 2.0 * s), awake)?;
-        rt.EndDraw(None, None)?;
+const ICON_AWAKE: &[u8] = include_bytes!("../../../assets/icons/tray-awake.ico");
+const ICON_SLEEP: &[u8] = include_bytes!("../../../assets/icons/tray-sleep.ico");
+pub const ICON_SIZES: [i32; 6] = [16, 20, 24, 32, 40, 48];
 
-        let pixels = canvas.straight_alpha_pixels();
-        let color: HBITMAP = CreateBitmap(size, size, 1, 32, Some(pixels.as_ptr() as *const _));
-        let mask_bytes = vec![0u8; (((size + 15) / 16) * 2 * size) as usize];
-        let mask: HBITMAP = CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr() as *const _));
-        let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
-        let icon = CreateIconIndirect(&info);
-        let _ = DeleteObject(color);
-        let _ = DeleteObject(mask);
-        icon
+/// Завантажити з .ico зображення потрібного розміру (або найближчого більшого).
+/// Лише user32: Direct2D під час роботи для іконок не потрібен.
+fn load_ico(ico: &[u8], size: i32) -> Option<HICON> {
+    let rd16 = |o: usize| u16::from_le_bytes([ico[o], ico[o + 1]]) as usize;
+    let rd32 = |o: usize| u32::from_le_bytes([ico[o], ico[o + 1], ico[o + 2], ico[o + 3]]) as usize;
+    let count = rd16(4);
+    let mut best: Option<(i32, usize, usize)> = None;
+    for k in 0..count {
+        let e = 6 + k * 16;
+        let w = if ico[e] == 0 { 256 } else { ico[e] as i32 };
+        let (len, off) = (rd32(e + 8), rd32(e + 12));
+        let better = match best {
+            None => true,
+            Some((bw, _, _)) => (w >= size && (bw < size || w < bw)) || (bw < size && w > bw),
+        };
+        if better {
+            best = Some((w, off, len));
+        }
     }
+    let (_, off, len) = best?;
+    unsafe {
+        CreateIconFromResourceEx(&ico[off..off + len], true, 0x0003_0000, size, size, LR_DEFAULTCOLOR).ok()
+    }
+}
+
+/// Записати .ico з кількома розмірами: 32 bpp DIB з неперемноженою альфою.
+fn write_ico(path: &std::path::Path, images: &[(i32, Vec<u8>)]) -> std::io::Result<()> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&[0, 0, 1, 0]);
+    out.extend_from_slice(&(images.len() as u16).to_le_bytes());
+    let mut blobs = Vec::new();
+    for (size, px) in images {
+        let s = *size as usize;
+        let mut b = Vec::new();
+        let header: [u32; 10] = [40, s as u32, (2 * s) as u32, 1 | (32 << 16), 0, 0, 0, 0, 0, 0];
+        for v in header {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for row in (0..s).rev() {
+            b.extend_from_slice(&px[row * s * 4..(row + 1) * s * 4]);
+        }
+        let mask_row = s.div_ceil(32) * 4;
+        b.extend(std::iter::repeat(0u8).take(mask_row * s));
+        blobs.push(b);
+    }
+    let mut offset = 6 + 16 * images.len();
+    for ((size, _), b) in images.iter().zip(&blobs) {
+        let w = if *size >= 256 { 0 } else { *size as u8 };
+        out.extend_from_slice(&[w, w, 0, 0]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += b.len();
+    }
+    for b in blobs {
+        out.extend_from_slice(&b);
+    }
+    std::fs::write(path, out)
+}
+
+/// `collector.exe --export-icons <папка>`: намалювати іконки трею з кота з дизайну.
+/// Запускається під час розробки; результат лежить у assets/icons.
+pub fn export_icons(dir: &std::path::Path) -> windows::core::Result<()> {
+    let gfx = Gfx::new()?;
+    let _ = std::fs::create_dir_all(dir);
+    for (name, awake) in [("tray-awake.ico", true), ("tray-sleep.ico", false)] {
+        let mut images = Vec::new();
+        for size in ICON_SIZES {
+            let canvas = Canvas::new(&gfx, size, size, 96.0)?;
+            unsafe {
+                let rt = &canvas.rt;
+                rt.BeginDraw();
+                rt.Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }));
+                // Полотно кота 76×64; беремо область 4..72 × 2..66.
+                let s = size as f32 / 68.0;
+                gfx::draw_cat(&gfx, rt, gfx::matrix(s, -4.0 * s, (size as f32 - 64.0 * s) / 2.0 - 2.0 * s), awake)?;
+                rt.EndDraw(None, None)?;
+            }
+            images.push((size, canvas.straight_alpha_pixels()));
+        }
+        write_ico(&dir.join(name), &images).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    }
+    Ok(())
 }

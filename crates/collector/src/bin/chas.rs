@@ -25,6 +25,12 @@ fn tz_offset_min() -> i32 {
     -bias
 }
 
+/// «09:25:07» — для перевірки точності відрізків.
+fn clock_s(utc_ms: i64, tz_min: i32) -> String {
+    let t = chas_core::time::local_ms_of_day(utc_ms, tz_min) / 1000;
+    format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -185,10 +191,11 @@ fn main() {
                     Kind::Paused => "пауза",
                 };
                 println!(
-                    "{}–{}  {:>8}  {:<9} {:?}  {}  {}",
-                    fmt_clock(s.start_ms, s.tz_min),
-                    fmt_clock(s.end_ms, s.tz_min),
-                    fmt_duration(s.dur()),
+                    "{}–{} {:>6}с  UTC{:+}  {:<9} {:?}  {}  {}",
+                    clock_s(s.start_ms, s.tz_min),
+                    clock_s(s.end_ms, s.tz_min),
+                    s.dur() / 1000,
+                    s.tz_min / 60,
                     kind,
                     s.reason,
                     s.exe.as_deref().unwrap_or("-"),

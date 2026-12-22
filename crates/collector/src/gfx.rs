@@ -40,17 +40,21 @@ pub fn parse_hex(s: &str) -> u32 {
 
 pub struct Gfx {
     pub d2d: ID2D1Factory,
-    pub dw: IDWriteFactory,
+    /// DirectWrite і шрифти вантажаться лише тоді, коли вперше треба текст.
+    text: std::cell::OnceCell<Option<TextRes>>,
+    round: ID2D1StrokeStyle,
+}
+
+struct TextRes {
+    dw: IDWriteFactory,
     latin: Option<IDWriteFontCollection>,
     fallback: Option<IDWriteFontFallback>,
-    round: ID2D1StrokeStyle,
 }
 
 impl Gfx {
     pub fn new() -> Result<Gfx> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let round = d2d.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES {
                     startCap: D2D1_CAP_STYLE_ROUND,
@@ -63,6 +67,13 @@ impl Gfx {
                 },
                 None,
             )?;
+            Ok(Gfx { d2d, text: std::cell::OnceCell::new(), round })
+        }
+    }
+
+    fn text(&self) -> Result<&TextRes> {
+        let res = self.text.get_or_init(|| unsafe {
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
             let (latin, fallback) = match load_fonts(&dw) {
                 Ok((l, f)) => (Some(l), Some(f)),
                 Err(e) => {
@@ -70,18 +81,20 @@ impl Gfx {
                     (None, None)
                 }
             };
-            Ok(Gfx { d2d, dw, latin, fallback, round })
-        }
+            Some(TextRes { dw, latin, fallback })
+        });
+        res.as_ref().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
     }
 
     /// Текстовий формат: `family` — "Nunito" або "Podkova".
     pub fn text_format(&self, family: &str, weight: i32, size: f32) -> Result<IDWriteTextFormat> {
+        let t = self.text()?;
         unsafe {
-            let (fam, coll): (Vec<u16>, Option<&IDWriteFontCollection>) = match &self.latin {
+            let (fam, coll): (Vec<u16>, Option<&IDWriteFontCollection>) = match &t.latin {
                 Some(c) => (crate::win::wide(family), Some(c)),
                 None => (crate::win::wide(if family == "Podkova" { "Georgia" } else { "Segoe UI" }), None),
             };
-            let f = self.dw.CreateTextFormat(
+            let f = t.dw.CreateTextFormat(
                 PCWSTR(fam.as_ptr()),
                 coll,
                 DWRITE_FONT_WEIGHT(weight),
@@ -91,7 +104,7 @@ impl Gfx {
                 w!("uk-UA"),
             )?;
             f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            if let (Some(fb), Ok(f1)) = (&self.fallback, f.cast::<IDWriteTextFormat1>()) {
+            if let (Some(fb), Ok(f1)) = (&t.fallback, f.cast::<IDWriteTextFormat1>()) {
                 f1.SetFontFallback(fb)?;
             }
             Ok(f)

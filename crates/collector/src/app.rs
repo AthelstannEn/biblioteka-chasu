@@ -33,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const MAIN_CLASS: PCWSTR = w!("BibliotekaChasuMain");
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
+/// Віджет (усі три вигляди) з'явиться на етапі 4; до того код є, але вимкнений.
+const WIDGET_ENABLED: bool = false;
 
 const TIMER_TICK: usize = 1;
 const TIMER_FLUSH: usize = 2;
@@ -76,7 +78,8 @@ pub struct App {
     rules: Rules,
     db: Db,
     tracker: Tracker,
-    gfx: Gfx,
+    /// Direct2D потрібен лише віджету; без віджета звільняється після малювання іконок.
+    gfx: Option<Gfx>,
     tray: Tray,
     widget: Option<Widget>,
     hwnd: HWND,
@@ -141,7 +144,7 @@ pub fn run(paths: Paths) -> Result<(), String> {
         if let Some(e) = err {
             logf!("{e}");
         }
-        let mut db = Db::open_rw(&paths.db).map_err(|e| format!("БД: {e}"))?;
+        let db = Db::open_rw(&paths.db).map_err(|e| format!("БД: {e}"))?;
         match db.recover_open() {
             Ok(n) if n > 0 => logf!("відновлено після аварійного завершення: закрито {n} відкритих відрізків"),
             Err(e) => logf!("recover_open: {e}"),
@@ -152,8 +155,8 @@ pub fn run(paths: Paths) -> Result<(), String> {
         let tz = win::tz_offset_min();
         let paused_since = settings.paused.then(|| settings.paused_since_ms.unwrap_or(now));
         let tracker = Tracker::new(tracker_config(&settings), now, win::mono_ms(), tz, paused_since);
-        let gfx = Gfx::new().map_err(|e| format!("Direct2D: {e}"))?;
-        let tray = Tray::new(hwnd, &gfx);
+        let tray = Tray::new(hwnd);
+        let gfx: Option<Gfx> = None;
 
         let mut hooks = Vec::new();
         for (a, b) in [(EVENT_FOREGROUND, EVENT_FOREGROUND), (EVENT_MOVESIZESTART, EVENT_MOVESIZEEND)] {
@@ -203,7 +206,7 @@ pub fn run(paths: Paths) -> Result<(), String> {
             a.purge_if_new_day(now);
             a.refresh_today(now);
             a.on_foreground(GetForegroundWindow());
-            if a.settings.widget.visible {
+            if WIDGET_ENABLED && a.settings.widget.visible {
                 a.show_widget(true, false);
             }
             a.refresh_ui(true);
@@ -568,9 +571,12 @@ impl App {
             format!("Бібліотека часу — {} активно", view.time)
         };
         self.tray.update(view.awake, &tip, force_tray);
-        if let Some(w) = self.widget.as_mut() {
+        if self.widget.as_ref().is_some_and(|w| w.is_visible() || force_tray) && self.gfx.is_none() {
+            self.gfx = Gfx::new().ok();
+        }
+        if let (Some(w), Some(g)) = (self.widget.as_mut(), self.gfx.as_ref()) {
             if w.is_visible() || force_tray {
-                if let Err(e) = w.render(&self.gfx, &view) {
+                if let Err(e) = w.render(g, &view) {
                     logf!("малювання віджета: {e}");
                 }
             }
@@ -758,19 +764,15 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_TRAY => {
             match win::loword(lparam.0 as usize) {
-                WM_LBUTTONUP => {
-                    with_app(|a| {
-                        let visible = a.widget.as_ref().is_some_and(|w| w.is_visible());
-                        a.show_widget(!visible, true);
-                    });
-                }
-                WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
                 _ => {}
             }
             return LRESULT(0);
         }
         WM_SHOW_WIDGET => {
-            with_app(|a| a.show_widget(true, true));
+            if WIDGET_ENABLED {
+                with_app(|a| a.show_widget(true, true));
+            }
             return LRESULT(0);
         }
         WM_DESTROY => {

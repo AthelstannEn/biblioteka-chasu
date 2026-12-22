@@ -21,6 +21,12 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--export-icons") {
+        let dir = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| "assets/icons".into());
+        let code = if tray::export_icons(&dir).is_ok() { 0 } else { 1 };
+        std::process::exit(code);
+    }
     let paths = paths::Paths::resolve();
     log::init(paths.log.clone());
 

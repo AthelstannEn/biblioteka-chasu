@@ -69,7 +69,7 @@ impl Widget {
                 hinst,
                 None,
             )?;
-            let mut wdg = Widget { hwnd, hover: false, last: None };
+            let wdg = Widget { hwnd, hover: false, last: None };
             let (x, y) = wdg.valid_position(pos);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             Ok(wdg)
