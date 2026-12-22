@@ -6,7 +6,7 @@
 
 use crate::svgpath::{self, Cmd};
 use std::mem::ManuallyDrop;
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use windows::core::{Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, E_FAIL, RECT};
 use windows::Win32::Graphics::DirectWrite::*;
@@ -60,7 +60,7 @@ pub fn svg(d: &str) -> Option<Path> {
     pb.finish()
 }
 
-fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
+pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
     PathBuilder::from_oval(Rect::from_xywh(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry)?)
 }
 
@@ -121,6 +121,34 @@ impl Canvas {
         self.fill(round_rect(l, t, r, b, rad), hex, ts);
     }
 
+    /// Заокруглений прямокутник з прозорістю (для тіні).
+    #[allow(clippy::too_many_arguments)] // координати як у CSS: l, t, r, b
+    pub fn round_rect_alpha(&mut self, l: f32, t: f32, r: f32, b: f32, rad: f32, hex: u32, alpha: u8) {
+        if let Some(p) = round_rect(l, t, r, b, rad) {
+            let mut pt = paint(hex);
+            pt.set_color_rgba8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, alpha);
+            self.pm.fill_path(&p, &pt, FillRule::Winding, self.ts, None);
+        }
+    }
+
+    /// Обведений заокруглений прямокутник: рамка `border` товщиною `bw` усередину, тло `fill`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_rect_bordered(&mut self, l: f32, t: f32, r: f32, b: f32, rad: f32, bw: f32, border: u32, fill: u32) {
+        self.round_rect(l, t, r, b, rad, border);
+        self.round_rect(l + bw, t + bw, r - bw, b - bw, (rad - bw).max(0.0), fill);
+    }
+
+    /// Вирізати форму до прозорості (очі й риски іконки трею).
+    pub fn erase(&mut self, p: Option<Path>, stroke_width: Option<f32>, ts: Transform) {
+        let Some(p) = p else { return };
+        let mut pt = paint(0);
+        pt.blend_mode = BlendMode::Clear;
+        match stroke_width {
+            Some(w) => self.pm.stroke_path(&p, &pt, &stroke(w, false), ts, None),
+            None => self.pm.fill_path(&p, &pt, FillRule::Winding, ts, None),
+        }
+    }
+
     pub fn svg_fill(&mut self, d: &str, hex: u32, dx: f32, dy: f32) {
         let ts = self.at(dx, dy, 1.0);
         self.fill(svg(d), hex, ts);
@@ -134,7 +162,7 @@ impl Canvas {
     /// Пікселі BGRA з перемноженою альфою — формат для UpdateLayeredWindow.
     pub fn bgra_premul(&self) -> Vec<u8> {
         let mut out = self.pm.data().to_vec();
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         out
@@ -143,7 +171,7 @@ impl Canvas {
     /// Пікселі BGRA з неперемноженою альфою — формат .ico.
     pub fn bgra_straight(&self) -> Vec<u8> {
         let mut out = self.bgra_premul();
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             let a = px[3] as u32;
             if a > 0 && a < 255 {
                 for c in &mut px[..3] {
@@ -229,27 +257,6 @@ pub fn draw_cat(c: &mut Canvas, dx: f32, dy: f32, s: f32, awake: bool, theme: Th
         );
         c.line(svg("M-30.5 -16q2.5 3 5.5 0M-18 -16q2.5 3 5.5 0"), WHITE, 2.0, true, t);
         c.fill(svg("M-23 -11h3.5l-1.75 2.2z"), NOSE, t);
-    }
-}
-
-/// Сірий кіт з макетів v.0.1. Лише для іконки трею (вона лишається без змін до етапу 2).
-pub fn draw_cat_classic(c: &mut Canvas, dx: f32, dy: f32, s: f32, awake: bool) {
-    let base = c.at(dx, dy, s);
-    c.fill(ellipse(38.0, 50.0, 34.0, 13.0), 0x2F6F78, base);
-    c.fill(ellipse(38.0, 47.0, 30.0, 10.0), 0x418C95, base);
-    let t = base.pre_concat(Transform::from_row(CAT_SCALE, 0.0, 0.0, CAT_SCALE, 38.0, 46.0));
-    if awake {
-        c.line(svg("M20 2Q42 -2 36 -24"), 0x9A93A6, 8.0, true, t);
-        c.fill(svg("M-18 4Q-20 -30 -4 -38H6Q22 -28 20 4z"), 0x7A7386, t);
-        c.fill(svg("M-17 -48L-16 -66L-5 -57H7L18 -66L19 -48Q18 -32 1 -32Q-16 -32 -17 -48z"), 0x8D8699, t);
-        c.fill(ellipse(-6.0, -47.0, 3.5, 4.5), EYES, t);
-        c.fill(ellipse(9.0, -47.0, 3.5, 4.5), EYES, t);
-        c.line(svg("M-6 -50v6M9 -50v6"), FUR, 2.0, true, t);
-    } else {
-        c.fill(svg("M-34 -4Q-36 -32 0 -33Q36 -32 35 -6Q30 8 0 8Q-30 8 -34 -4z"), 0x7A7386, t);
-        c.line(svg("M30 -8Q38 10 8 9Q-10 9 -14 2"), 0x9A93A6, 9.0, true, t);
-        c.fill(svg("M-33 -22L-31 -34L-21 -27L-13 -34L-9 -21Q-7 -4 -21 -3Q-36 -4 -33 -22z"), 0x8D8699, t);
-        c.line(svg("M-28 -15q3 3 6 0M-19 -15q3 3 6 0"), FUR, 2.2, true, t);
     }
 }
 
@@ -384,7 +391,9 @@ impl Fonts {
             // Як у браузері: півінтерліньяжу над і під вмістом рядка.
             (f.faces.clone(), top + (st.line_height - (a + d)) / 2.0 + a)
         };
-        let clip_px = (clip_right * scale).round() as i32;
+        // Зсув полотна (наприклад, поля під тінь у меню) — як для фігур.
+        let (ox, oy) = (c.ts.tx, c.ts.ty);
+        let clip_px = (clip_right * scale + ox).round() as i32;
         let mut pen = x;
         let mut i = 0;
         while i < glyphs.len() {
@@ -417,8 +426,8 @@ impl Fonts {
                     DWRITE_MEASURING_MODE_NATURAL,
                     DWRITE_GRID_FIT_MODE_DEFAULT,
                     DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                    start_pen * scale,
-                    baseline * scale,
+                    start_pen * scale + ox,
+                    baseline * scale + oy,
                 )
             };
             unsafe { ManuallyDrop::drop(&mut run.fontFace) };
@@ -505,7 +514,7 @@ unsafe fn load_fonts(dw: &IDWriteFactory2) -> Result<Vec<(&'static str, IDWriteF
         let size = stream.GetFileSize()?;
         let mut frag: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut ctx: *mut std::ffi::c_void = std::ptr::null_mut();
-        stream.ReadFileFragment(&mut frag as *mut _ as *mut *mut std::ffi::c_void, 0, size, &mut ctx)?;
+        stream.ReadFileFragment(&mut frag as *mut _, 0, size, &mut ctx)?;
         // owner = None: завантажувач робить власну копію даних.
         let file = loader.CreateInMemoryFontFileReference(&f6, frag as *const _, size as u32, None)?;
         stream.ReleaseFileFragment(ctx);

@@ -1,6 +1,6 @@
 //! Дрібні обгортки над Windows API.
 
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -55,10 +55,6 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn hstring(s: &str) -> HSTRING {
-    HSTRING::from(s)
-}
-
 /// Іменований м'ютекс: друга копія збирача не запуститься.
 pub struct SingleInstance(#[allow(dead_code)] HANDLE);
 
@@ -70,6 +66,27 @@ pub fn single_instance(name: &str) -> Option<SingleInstance> {
             return None;
         }
         Some(SingleInstance(h))
+    }
+}
+
+/// Світла панель завдань (Параметри → Персоналізація → Кольори → «Режим Windows»).
+pub fn light_taskbar() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut v: u32 = 0;
+    let mut size = 4u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut size),
+        ) == ERROR_SUCCESS
+            && v == 1
     }
 }
 

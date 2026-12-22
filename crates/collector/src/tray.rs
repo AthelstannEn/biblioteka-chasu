@@ -1,58 +1,86 @@
-//! Іконка в треї й меню.
+//! Іконка в треї: 3 стани (запис, неактивність, пауза) × темна і світла панель
+//! завдань — за макетом «Іконка в треї, 16–32». Меню — у menu.rs.
 
 use crate::paint::{self, Canvas};
-use windows::Win32::Foundation::{HWND, POINT};
+use tiny_skia::Transform;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 
-pub mod cmd {
-    pub const PAUSE: usize = 101;
-    pub const WIDGET: usize = 102;
-    pub const SUMMARY: usize = 103;
-    pub const FOLDER: usize = 104;
-    pub const RELOAD: usize = 105;
-    pub const AUTOSTART: usize = 106;
-    pub const EXIT: usize = 199;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrayState {
+    Live,
+    Idle,
+    Paused,
+}
+
+impl TrayState {
+    const ALL: [TrayState; 3] = [TrayState::Live, TrayState::Idle, TrayState::Paused];
+
+    fn name(self) -> &'static str {
+        match self {
+            TrayState::Live => "live",
+            TrayState::Idle => "idle",
+            TrayState::Paused => "paused",
+        }
+    }
+}
+
+/// Порядок: стан × (темна, світла).
+const ICONS: [&[u8]; 6] = [
+    include_bytes!("../../../assets/icons/tray-live-dark.ico"),
+    include_bytes!("../../../assets/icons/tray-live-light.ico"),
+    include_bytes!("../../../assets/icons/tray-idle-dark.ico"),
+    include_bytes!("../../../assets/icons/tray-idle-light.ico"),
+    include_bytes!("../../../assets/icons/tray-paused-dark.ico"),
+    include_bytes!("../../../assets/icons/tray-paused-light.ico"),
+];
+
+fn index(state: TrayState, light: bool) -> usize {
+    state as usize * 2 + light as usize
 }
 
 pub struct Tray {
     hwnd: HWND,
-    icon_awake: HICON,
-    icon_sleep: HICON,
+    icons: [HICON; 6],
+    light: bool,
     added: bool,
-    showing_awake: Option<bool>,
-}
-
-pub struct MenuState {
-    pub paused: bool,
-    pub widget_visible: bool,
-    pub autostart: bool,
+    last: Option<(TrayState, bool, String)>,
 }
 
 impl Tray {
-    pub fn new(hwnd: HWND) -> Tray {
+    pub fn new(hwnd: HWND, light: bool) -> Tray {
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }.max(96);
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
-        Tray {
-            hwnd,
-            icon_awake: load_ico(ICON_AWAKE, size).unwrap_or_default(),
-            icon_sleep: load_ico(ICON_SLEEP, size).unwrap_or_default(),
-            added: false,
-            showing_awake: None,
+        let icons = ICONS.map(|ico| load_ico(ico, size).unwrap_or_default());
+        Tray { hwnd, icons, light, added: false, last: None }
+    }
+
+    /// Змінилася тема панелі завдань. true, якщо іконку треба перемалювати.
+    pub fn set_light(&mut self, light: bool) -> bool {
+        std::mem::replace(&mut self.light, light) != light
+    }
+
+    pub fn rect_id(&self) -> NOTIFYICONIDENTIFIER {
+        NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            ..Default::default()
         }
     }
 
-    fn data(&self, awake: bool, tip: &str) -> NOTIFYICONDATAW {
+    fn data(&self, state: TrayState, tip: &str) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY,
-            hIcon: if awake { self.icon_awake } else { self.icon_sleep },
+            hIcon: self.icons[index(state, self.light)],
             ..Default::default()
         };
         for (i, c) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
@@ -61,62 +89,33 @@ impl Tray {
         nid
     }
 
-    /// Додати або оновити іконку. Після перезапуску Провідника викликати з `force`.
-    pub fn update(&mut self, awake: bool, tip: &str, force: bool) {
-        let nid = self.data(awake, tip);
+    /// Додати або оновити іконку (лише якщо щось змінилося). Після перезапуску Провідника — з `force`.
+    pub fn update(&mut self, state: TrayState, tip: &str, force: bool) {
+        let key = (state, self.light, tip.to_string());
+        if !force && self.added && self.last.as_ref() == Some(&key) {
+            return;
+        }
+        let nid = self.data(state, tip);
         unsafe {
             if !self.added || force {
                 self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool() || self.added;
+                if force {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
             } else {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
         }
-        self.showing_awake = Some(awake);
+        self.last = Some(key);
     }
 
     pub fn remove(&mut self) {
         if self.added {
-            let nid = self.data(true, "");
+            let nid = self.data(TrayState::Live, "");
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
             self.added = false;
-        }
-    }
-
-    /// Показати меню і повернути вибрану команду. Викликати поза позиченням App.
-    pub fn show_menu(hwnd: HWND, st: &MenuState) -> usize {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return 0 };
-            let item = |id: usize, text: &str, checked: bool| {
-                let wtext = crate::win::wide(text);
-                let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-                let _ = AppendMenuW(menu, flags, id, windows::core::PCWSTR(wtext.as_ptr()));
-            };
-            item(cmd::PAUSE, if st.paused { "Продовжити запис" } else { "Поставити запис на паузу" }, false);
-            item(cmd::WIDGET, if st.widget_visible { "Сховати віджет" } else { "Показати віджет" }, false);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            item(cmd::SUMMARY, "Підсумок дня в консолі", false);
-            item(cmd::FOLDER, "Відкрити папку даних", false);
-            item(cmd::RELOAD, "Перечитати налаштування й правила", false);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            item(cmd::EXIT, "Вийти й зупинити запис", false);
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            let id = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                None,
-            );
-            let _ = PostMessageW(hwnd, WM_NULL, None, None);
-            let _ = DestroyMenu(menu);
-            id.0 as usize
         }
     }
 }
@@ -125,14 +124,13 @@ impl Drop for Tray {
     fn drop(&mut self) {
         self.remove();
         unsafe {
-            let _ = DestroyIcon(self.icon_awake);
-            let _ = DestroyIcon(self.icon_sleep);
+            for i in self.icons {
+                let _ = DestroyIcon(i);
+            }
         }
     }
 }
 
-const ICON_AWAKE: &[u8] = include_bytes!("../../../assets/icons/tray-awake.ico");
-const ICON_SLEEP: &[u8] = include_bytes!("../../../assets/icons/tray-sleep.ico");
 pub const ICON_SIZES: [i32; 6] = [16, 20, 24, 32, 40, 48];
 
 /// Завантажити з .ico зображення потрібного розміру (або найближчого більшого).
@@ -177,7 +175,7 @@ fn write_ico(path: &std::path::Path, images: &[(i32, Vec<u8>)]) -> std::io::Resu
             b.extend_from_slice(&px[row * s * 4..(row + 1) * s * 4]);
         }
         let mask_row = s.div_ceil(32) * 4;
-        b.extend(std::iter::repeat(0u8).take(mask_row * s));
+        b.extend(std::iter::repeat_n(0u8, mask_row * s));
         blobs.push(b);
     }
     let mut offset = 6 + 16 * images.len();
@@ -196,22 +194,47 @@ fn write_ico(path: &std::path::Path, images: &[(i32, Vec<u8>)]) -> std::io::Resu
     std::fs::write(path, out)
 }
 
-/// `collector.exe --export-icons <папка>`: намалювати іконки трею з кота з дизайну.
+/// Гліф іконки трею з макета (сітка 24×24): голова кота; очі й риски вирізані до прозорості,
+/// тож іконка однаково виглядає на будь-якому тлі панелі.
+pub fn draw_glyph(c: &mut Canvas, size: f32, state: TrayState, light: bool) {
+    // Макет: "M3 4l6 4h6l6-4v10a7 7 0 0 1-7 7h-4a7 7 0 0 1-7-7z". Дуги — чверті кола r=7,
+    // тут записані кубічними кривими (svgpath дуг не розбирає).
+    const HEAD: &str = "M3 4L9 8H15L21 4V14C21 17.866 17.866 21 14 21H10C6.134 21 3 17.866 3 14Z";
+    let ts = c.ts.pre_concat(Transform::from_scale(size / 24.0, size / 24.0));
+    match state {
+        TrayState::Live => {
+            c.fill(paint::svg(HEAD), if light { 0x8A3E22 } else { 0xF0B64A }, ts);
+            c.erase(paint::ellipse(8.5, 13.5, 1.9, 1.9), None, ts);
+            c.erase(paint::ellipse(15.5, 13.5, 1.9, 1.9), None, ts);
+        }
+        TrayState::Idle => {
+            c.fill(paint::svg(HEAD), if light { 0x51605E } else { 0xB9C6C2 }, ts);
+            c.erase(paint::svg("M6 13.5h5M13 13.5h5"), Some(2.2), ts);
+        }
+        TrayState::Paused => {
+            let col = if light { 0x1F2F2E } else { 0xF6EAD2 };
+            c.line(paint::svg(HEAD), col, 2.0, false, ts);
+            c.line(paint::svg("M9.5 11v6M14.5 11v6"), col, 2.4, false, ts);
+        }
+    }
+}
+
+/// `collector.exe --export-icons <папка>`: намалювати іконки трею й програми.
 /// Запускається під час розробки; результат лежить у assets/icons.
 pub fn export_icons(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    for (name, awake) in [("tray-awake.ico", true), ("tray-sleep.ico", false)] {
-        let mut images = Vec::new();
-        for size in ICON_SIZES {
-            let mut c = Canvas::new(size as u32, size as u32, 1.0).ok_or(std::io::ErrorKind::Other)?;
-            // Полотно кота 76×64; беремо область 4..72 × 2..66.
-            let s = size as f32 / 68.0;
-            paint::draw_cat_classic(&mut c, -4.0 * s, (size as f32 - 64.0 * s) / 2.0 - 2.0 * s, s, awake);
-            images.push((size, c.bgra_straight()));
+    for state in TrayState::ALL {
+        for (light, theme) in [(false, "dark"), (true, "light")] {
+            let mut images = Vec::new();
+            for size in ICON_SIZES {
+                let mut c = Canvas::new(size as u32, size as u32, 1.0).ok_or(std::io::ErrorKind::Other)?;
+                draw_glyph(&mut c, size as f32, state, light);
+                images.push((size, c.bgra_straight()));
+            }
+            write_ico(&dir.join(format!("tray-{}-{theme}.ico", state.name())), &images)?;
         }
-        write_ico(&dir.join(name), &images)?;
     }
-    // Іконка програми (exe, ярлики, «Програми й компоненти») — новий чорно-білий кіт.
+    // Іконка програми (exe, ярлики, «Програми й компоненти») — чорно-білий кіт.
     let mut images = Vec::new();
     for size in [16, 20, 24, 32, 40, 48, 64, 128, 256] {
         let mut c = Canvas::new(size as u32, size as u32, 1.0).ok_or(std::io::ErrorKind::Other)?;
@@ -221,4 +244,26 @@ pub fn export_icons(dir: &std::path::Path) -> std::io::Result<()> {
     }
     write_ico(&dir.join("app.ico"), &images)?;
     Ok(())
+}
+
+/// Аркуш для перевірки: усі стани на темній і світлій панелі, 16/20/24/32 px.
+pub fn preview_sheet(path: &std::path::Path) -> std::io::Result<()> {
+    let sizes = [16, 20, 24, 32];
+    let (cell, rows) = (44u32, 3u32);
+    let w = cell * sizes.len() as u32 * 2;
+    let mut c = Canvas::new(w, cell * rows, 1.0).ok_or(std::io::ErrorKind::Other)?;
+    c.round_rect(0.0, 0.0, (w / 2) as f32, (cell * rows) as f32, 0.0, 0x1C2529);
+    c.round_rect((w / 2) as f32, 0.0, w as f32, (cell * rows) as f32, 0.0, 0xFFFFFF);
+    for (r, state) in TrayState::ALL.into_iter().enumerate() {
+        for (half, light) in [(0u32, false), (1, true)] {
+            for (k, size) in sizes.into_iter().enumerate() {
+                let x = (half * cell * sizes.len() as u32 + k as u32 * cell) as f32 + (cell as f32 - size as f32) / 2.0;
+                let y = (r as u32 * cell) as f32 + (cell as f32 - size as f32) / 2.0;
+                let mut g = Canvas::new(size, size, 1.0).ok_or(std::io::ErrorKind::Other)?;
+                draw_glyph(&mut g, size as f32, state, light);
+                c.pm.draw_pixmap(x as i32, y as i32, g.pm.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
+            }
+        }
+    }
+    paint::save_bmp(&c, path)
 }

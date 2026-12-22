@@ -1,22 +1,23 @@
-//! Головний цикл збирача: приховане вікно, хуки, таймери, трей, віджет.
+//! Головний цикл збирача: приховане вікно, хуки, таймери, трей, меню, віджет.
 //!
 //! Усе працює в одному потоці. Події приходять через чергу повідомлень:
 //! SetWinEventHook (WINEVENT_OUTOFCONTEXT), WM_INPUT, WM_TIMER, сесія, живлення.
 //! Опитування вікна немає: таймер раз на 10 с лише перевіряє неактивність,
 //! сон і північ.
 
+use crate::menu::{self, Act, Anchor, Menu, MenuView};
 use crate::paint::{self, Fonts};
 use crate::paths::Paths;
 use crate::procinfo::{self, ProcCache};
 use crate::rawinput::InputState;
-use crate::tray::{self, MenuState, Tray, WM_TRAY};
+use crate::tray::{Tray, TrayState, WM_TRAY};
 use crate::widget::{self, View, Widget};
 use crate::{autostart, logf, win};
 use chas_core::db::Db;
 use chas_core::model::{InputCounts, MinuteInputs};
 use chas_core::rules::Rules;
 use chas_core::settings::Settings;
-use chas_core::time::{day_start_utc, fmt_clock, fmt_hmm, local_day, DAY, MIN};
+use chas_core::time::{day_start_utc, fmt_clock, fmt_duration, fmt_hmm, local_day, next_local_midnight, DAY, MIN};
 use chas_core::tracker::{FgWindow, Status, Tracker, TrackerConfig};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -26,7 +27,8 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, 
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use std::time::SystemTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,6 +42,14 @@ const WIDGET_ENABLED: bool = true;
 const TIMER_TICK: usize = 1;
 const TIMER_FLUSH: usize = 2;
 const TIMER_TITLE: usize = 3;
+const TIMER_RESUME: usize = 4;
+const TIMER_TASKBAR: usize = 5;
+/// Скільки чекати, чи клік по панелі завдань був кліком по нашій іконці.
+const TASKBAR_GRACE_MS: u32 = 700;
+/// Допуск між нашою позначкою власного введення і часом з GetLastInputInfo.
+const OWN_INPUT_SLACK_MS: i64 = 300;
+/// Клік по іконці, що щойно закрив меню, не має відкривати його знову.
+const MENU_REOPEN_GUARD_MS: i64 = 400;
 const TICK_MS: u32 = 10_000;
 const TITLE_DEBOUNCE_MS: u32 = 1_500;
 const TITLE_MAX_WAIT_MS: i64 = 10_000;
@@ -83,6 +93,8 @@ pub struct App {
     fonts: Option<Fonts>,
     tray: Tray,
     widget: Option<Widget>,
+    menu: Option<Menu>,
+    menu_closed_at: i64,
     hwnd: HWND,
     own_pid: u32,
     fg_hwnd: HWND,
@@ -93,6 +105,15 @@ pub struct App {
     minutes: BTreeMap<i64, (i32, InputCounts)>,
     procs: ProcCache,
     title_pending: Option<i64>,
+    /// Клік по панелі завдань, що чекає: можливо, це клік по нашій іконці.
+    taskbar_pending: Option<HWND>,
+    /// Останнє власне введення (віджет, меню, іконка) і останнє чуже (UTC мс).
+    own_input_ms: i64,
+    foreign_input_ms: i64,
+    /// Останній зарахований клік: (хвилина, коли) — щоб забрати клік по нашій іконці.
+    last_click: Option<(i64, i64)>,
+    /// Час зміни settings.json і rules.json: зміна → перечитати без перезапуску.
+    config_mtimes: (Option<SystemTime>, Option<SystemTime>),
     last_flush: i64,
     db_today_active: i64,
     today_start: i64,
@@ -119,6 +140,7 @@ pub fn run(paths: Paths) -> Result<(), String> {
         };
         RegisterClassW(&wc);
         widget::register_class(Some(widget_wndproc));
+        menu::register_class(Some(menu_wndproc));
 
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -137,9 +159,17 @@ pub fn run(paths: Paths) -> Result<(), String> {
         .map_err(|e| format!("CreateWindowExW: {e}"))?;
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
-        let (settings, err) = Settings::load_or_create(&paths.settings);
+        let (mut settings, err) = Settings::load_or_create(&paths.settings);
         if let Some(e) = err {
             logf!("{e}");
+        }
+        let now = win::now_ms();
+        if settings.paused && settings.paused_until_ms.is_some_and(|u| u <= now) {
+            // Пауза на час скінчилася, поки збирач не працював.
+            settings.paused = false;
+            settings.paused_since_ms = None;
+            settings.paused_until_ms = None;
+            let _ = settings.save(&paths.settings);
         }
         let (rules, err) = Rules::load_or_create(&paths.rules);
         if let Some(e) = err {
@@ -152,11 +182,10 @@ pub fn run(paths: Paths) -> Result<(), String> {
             _ => {}
         }
 
-        let now = win::now_ms();
         let tz = win::tz_offset_min();
         let paused_since = settings.paused.then(|| settings.paused_since_ms.unwrap_or(now));
         let tracker = Tracker::new(tracker_config(&settings), now, win::mono_ms(), tz, paused_since);
-        let tray = Tray::new(hwnd);
+        let tray = Tray::new(hwnd, win::light_taskbar());
 
         let mut hooks = Vec::new();
         for (a, b) in [(EVENT_FOREGROUND, EVENT_FOREGROUND), (EVENT_MOVESIZESTART, EVENT_MOVESIZEEND)] {
@@ -183,6 +212,8 @@ pub fn run(paths: Paths) -> Result<(), String> {
             fonts: None,
             tray,
             widget: None,
+            menu: None,
+            menu_closed_at: 0,
             hwnd,
             own_pid: std::process::id(),
             fg_hwnd: HWND::default(),
@@ -193,6 +224,11 @@ pub fn run(paths: Paths) -> Result<(), String> {
             minutes: BTreeMap::new(),
             procs: ProcCache::default(),
             title_pending: None,
+            taskbar_pending: None,
+            own_input_ms: 0,
+            foreign_input_ms: win::last_input_ms(now),
+            last_click: None,
+            config_mtimes: (None, None),
             last_flush: now,
             db_today_active: 0,
             today_start: 0,
@@ -203,6 +239,9 @@ pub fn run(paths: Paths) -> Result<(), String> {
         logf!("запуск, версія {}", env!("CARGO_PKG_VERSION"));
 
         with_app(|a| {
+            a.config_mtimes = a.read_config_mtimes();
+            a.sync_autostart();
+            a.schedule_resume(now);
             a.purge_if_new_day(now);
             a.refresh_today(now);
             a.on_foreground(GetForegroundWindow());
@@ -242,6 +281,36 @@ impl App {
         if hwnd.0.is_null() {
             return;
         }
+        if is_taskbar(hwnd) {
+            // Можливо, це клік по нашій іконці: тоді панель завдань не рахуємо.
+            self.taskbar_pending = Some(hwnd);
+            unsafe {
+                SetTimer(self.hwnd, TIMER_TASKBAR, TASKBAR_GRACE_MS, None);
+            }
+            return;
+        }
+        self.cancel_taskbar_pending();
+        self.apply_foreground(hwnd);
+    }
+
+    fn cancel_taskbar_pending(&mut self) {
+        if self.taskbar_pending.take().is_some() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_TASKBAR);
+            }
+        }
+    }
+
+    pub fn on_taskbar_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TASKBAR);
+        }
+        if let Some(h) = self.taskbar_pending.take() {
+            self.apply_foreground(h);
+        }
+    }
+
+    fn apply_foreground(&mut self, hwnd: HWND) {
         let now = win::now_ms();
         let Some(info) = procinfo::window_info(hwnd, &mut self.procs, now) else { return };
         if info.owner_pid == self.own_pid {
@@ -312,22 +381,85 @@ impl App {
     pub fn on_raw_input(&mut self, lparam: LPARAM) {
         let status = self.tracker.status();
         let counting = matches!(status, Status::Active | Status::Idle { .. });
-        let counts = self.input.handle(lparam, self.settings.count_mouse && counting, self.settings.count_keys && counting);
-        if matches!(status, Status::Idle { .. }) {
-            // Будь-яке введення (навіть рух) повертає з неактивності одразу.
-            let now = win::now_ms();
-            self.tracker.on_activity_check(now, win::last_input_ms(now));
+        let idle = matches!(status, Status::Idle { .. });
+        let own_windows = self.own_windows();
+        let menu_hwnd = self.menu.as_ref().map(|m| m.hwnd);
+        let is_own = |keyboard: bool| {
+            if keyboard {
+                menu_hwnd.is_some_and(|m| unsafe { GetForegroundWindow() } == m)
+            } else {
+                cursor_over(&own_windows)
+            }
+        };
+        let raw = self.input.handle(
+            lparam,
+            self.settings.count_mouse && counting,
+            self.settings.count_keys && counting,
+            idle,
+            &is_own,
+        );
+        let now = win::now_ms();
+        if raw.own {
+            self.own_input_ms = now;
+        } else if raw.counts.is_some() {
+            self.foreign_input_ms = now;
+        }
+        if idle && !raw.own {
+            // Будь-яке чуже введення (навіть рух) повертає з неактивності одразу.
+            let last = self.effective_last_input(now);
+            self.tracker.on_activity_check(now, last);
             self.refresh_ui(false);
         }
-        if let Some(c) = counts {
+        if let Some(c) = raw.counts {
             self.add_counts(c);
         }
+    }
+
+    fn own_windows(&self) -> [HWND; 2] {
+        [self.widget.as_ref().map_or(HWND::default(), |w| w.hwnd), self.menu.as_ref().map_or(HWND::default(), |m| m.hwnd)]
+    }
+
+    /// Остання мить чужого введення. GetLastInputInfo бачить і кліки по нашому
+    /// віджету чи меню; їх відкидаємо, щоб вони не виводили з неактивності.
+    fn effective_last_input(&mut self, now: i64) -> i64 {
+        let li = win::last_input_ms(now);
+        if li > self.own_input_ms + OWN_INPUT_SLACK_MS {
+            self.foreign_input_ms = self.foreign_input_ms.max(li);
+        }
+        self.foreign_input_ms
+    }
+
+    pub fn mark_own_input(&mut self) {
+        self.own_input_ms = win::now_ms();
     }
 
     fn add_counts(&mut self, c: InputCounts) {
         let now = win::now_ms();
         let tz = self.tracker.tz();
-        self.minutes.entry(now.div_euclid(MIN)).or_insert((tz, InputCounts::default())).1.add(&c);
+        let minute = now.div_euclid(MIN);
+        if c.clicks > 0 {
+            self.last_click = Some((minute, now));
+        }
+        self.minutes.entry(minute).or_insert((tz, InputCounts::default())).1.add(&c);
+    }
+
+    /// Клік по нашій іконці в треї Raw Input уже зарахував як клік по панелі завдань — забрати.
+    fn uncount_last_click(&mut self) {
+        let now = win::now_ms();
+        if let Some((minute, at)) = self.last_click.take() {
+            if now - at < 1500 {
+                if let Some((_, c)) = self.minutes.get_mut(&minute) {
+                    c.clicks = c.clicks.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    pub fn on_tray_click(&mut self) {
+        self.mark_own_input();
+        self.uncount_last_click();
+        self.cancel_taskbar_pending();
+        self.toggle_menu(None);
     }
 
     pub fn on_movesize(&mut self, start: bool, _hwnd: HWND) {
@@ -344,7 +476,10 @@ impl App {
     pub fn on_tick(&mut self) {
         let now = win::now_ms();
         let tz = win::tz_offset_min();
-        self.tracker.on_tick(now, win::mono_ms(), tz, win::last_input_ms(now));
+        let last = self.effective_last_input(now);
+        self.tracker.on_tick(now, win::mono_ms(), tz, last);
+        self.check_resume();
+        self.check_config_files();
         self.purge_if_new_day(now);
         if local_day(now, self.tracker.tz()) != local_day(self.today_start, self.tracker.tz()) {
             self.refresh_today(now);
@@ -442,25 +577,87 @@ impl App {
         self.refresh_ui(false);
     }
 
+    /// Кнопка на віджеті: пауза без строку або продовжити.
     pub fn toggle_pause(&mut self) {
-        let now = win::now_ms();
         if self.tracker.is_paused() {
-            self.tracker.unpause(now);
-            self.settings.paused = false;
-            self.settings.paused_since_ms = None;
+            self.resume();
         } else {
+            self.pause_until(None);
+        }
+    }
+
+    /// Пауза до `until` (None — доки не продовжать вручну).
+    pub fn pause_until(&mut self, until: Option<i64>) {
+        let now = win::now_ms();
+        if !self.tracker.is_paused() {
             self.tracker.pause(now);
-            self.settings.paused = true;
             self.settings.paused_since_ms = Some(now);
         }
+        self.settings.paused = true;
+        self.settings.paused_until_ms = until;
+        self.schedule_resume(now);
         self.save_settings();
         self.flush();
         self.refresh_ui(false);
     }
 
-    fn save_settings(&self) {
+    pub fn resume(&mut self) {
+        let now = win::now_ms();
+        self.tracker.unpause(now);
+        self.settings.paused = false;
+        self.settings.paused_since_ms = None;
+        self.settings.paused_until_ms = None;
+        self.schedule_resume(now);
+        self.save_settings();
+        self.flush();
+        self.refresh_ui(false);
+    }
+
+    /// Таймер на кінець паузи. Після сну WM_TIMER може запізнитися — тоді спрацює on_tick.
+    fn schedule_resume(&self, now: i64) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_RESUME);
+            if let (true, Some(until)) = (self.settings.paused, self.settings.paused_until_ms) {
+                SetTimer(self.hwnd, TIMER_RESUME, (until - now).clamp(1000, 0x7FFF_FFFF) as u32, None);
+            }
+        }
+    }
+
+    pub fn check_resume(&mut self) {
+        let now = win::now_ms();
+        match (self.tracker.is_paused(), self.settings.paused_until_ms) {
+            (true, Some(until)) if until <= now + 500 => {
+                logf!("пауза скінчилася о {}, запис продовжено", fmt_clock(until, self.tracker.tz()));
+                self.resume();
+            }
+            (true, Some(_)) => self.schedule_resume(now),
+            _ => {}
+        }
+    }
+
+    fn save_settings(&mut self) {
         if let Err(e) = self.settings.save(&self.paths.settings) {
             logf!("settings.json: {e}");
+        }
+        self.config_mtimes.0 = mtime(&self.paths.settings);
+    }
+
+    fn read_config_mtimes(&self) -> (Option<SystemTime>, Option<SystemTime>) {
+        (mtime(&self.paths.settings), mtime(&self.paths.rules))
+    }
+
+    /// settings.json чи rules.json змінили ззовні (Блокнот, згодом — кімната): перечитати.
+    fn check_config_files(&mut self) {
+        let now = self.read_config_mtimes();
+        if now != self.config_mtimes {
+            self.config_mtimes = now;
+            self.reload();
+        }
+    }
+
+    fn sync_autostart(&self) {
+        if let Some(msg) = autostart::sync(self.settings.autostart) {
+            logf!("{msg}");
         }
     }
 
@@ -533,21 +730,22 @@ impl App {
         self.db_today_active + self.tracker.unflushed_active_ms(now, self.today_start, self.last_flush)
     }
 
+    /// Категорія поточного вікна: назва й колір.
+    fn current_category(&self) -> Option<(String, u32)> {
+        let f = self.tracker.foreground()?;
+        let m = self.rules.classify(&f.exe, f.title.as_deref());
+        let cat = self.rules.category(m.category);
+        Some((
+            cat.map_or_else(|| "Інше".to_string(), |c| c.name.clone()),
+            cat.map_or(0xA3AFBA, |c| paint::parse_hex(&c.color)),
+        ))
+    }
+
     fn view(&self, now: i64) -> View {
         let status = self.tracker.status();
         let tz = self.tracker.tz();
         let (line, dot) = match &status {
-            Status::Active => match self.tracker.foreground() {
-                Some(f) => {
-                    let m = self.rules.classify(&f.exe, f.title.as_deref());
-                    let cat = self.rules.category(m.category);
-                    (
-                        cat.map_or_else(|| "Інше".to_string(), |c| c.name.clone()),
-                        cat.map_or(0xA3AFBA, |c| paint::parse_hex(&c.color)),
-                    )
-                }
-                None => ("Очікую вікно".to_string(), 0xA3AFBA),
-            },
+            Status::Active => self.current_category().unwrap_or_else(|| ("Очікую вікно".to_string(), 0xA3AFBA)),
             Status::Excluded => ("Не записується".to_string(), 0xA3AFBA),
             Status::Idle { since_ms } => (format!("Неактивно {} хв", ((now - since_ms) / MIN).max(0)), 0xA3AFBA),
             Status::Paused { since_ms } => (format!("Запис на паузі з {}", fmt_clock(*since_ms, tz)), 0xF6EAD2),
@@ -562,17 +760,50 @@ impl App {
         }
     }
 
+    fn menu_view(&self, now: i64) -> MenuView {
+        let tz = self.tracker.tz();
+        let status = match self.tracker.status() {
+            Status::Active => {
+                format!("Записую: {}", self.current_category().map_or_else(|| "очікую вікно".to_string(), |c| c.0))
+            }
+            Status::Excluded => "Не записую: це вікно у винятках".to_string(),
+            Status::Idle { .. } => "Неактивно, активно сьогодні".to_string(),
+            Status::Paused { .. } => match self.settings.paused_until_ms {
+                Some(u) if local_day(u - 1, tz) > local_day(now, tz) => "На паузі до завтра, активно сьогодні".to_string(),
+                Some(u) => format!("На паузі до {}, активно сьогодні", fmt_clock(u, tz)),
+                None => "На паузі, активно сьогодні".to_string(),
+            },
+            Status::Away => "Екран заблоковано".to_string(),
+        };
+        MenuView {
+            status,
+            total: fmt_duration(self.today_active_ms(now)),
+            paused: self.tracker.is_paused(),
+            widget_visible: self.widget.as_ref().is_some_and(|w| w.is_visible()),
+        }
+    }
+
     fn refresh_ui(&mut self, force_tray: bool) {
         let now = win::now_ms();
         let view = self.view(now);
-        let tip = if view.paused {
-            format!("Бібліотека часу — {} активно, запис на паузі", view.time)
-        } else {
-            format!("Бібліотека часу — {} активно", view.time)
+        let total = fmt_duration(self.today_active_ms(now));
+        let (state, tip) = match self.tracker.status() {
+            Status::Active => (TrayState::Live, format!("Бібліотека часу: {total} активно")),
+            Status::Paused { .. } => (TrayState::Paused, format!("Бібліотека часу: {total} активно, запис на паузі")),
+            _ => (TrayState::Idle, format!("Бібліотека часу: {total} активно, зараз неактивно")),
         };
-        self.tray.update(view.awake, &tip, force_tray);
-        if self.widget.as_ref().is_some_and(|w| w.is_visible() || force_tray) && self.fonts.is_none() {
+        self.tray.update(state, &tip, force_tray);
+        let need_fonts = self.menu.is_some() || self.widget.as_ref().is_some_and(|w| w.is_visible() || force_tray);
+        if need_fonts && self.fonts.is_none() {
             self.fonts = Fonts::new().ok();
+        }
+        if self.menu.is_some() {
+            let mv = self.menu_view(now);
+            if let (Some(m), Some(f)) = (self.menu.as_mut(), self.fonts.as_mut()) {
+                if let Err(e) = m.render(f, &mv) {
+                    logf!("малювання меню: {e}");
+                }
+            }
         }
         if let (Some(w), Some(f)) = (self.widget.as_mut(), self.fonts.as_mut()) {
             if w.is_visible() || force_tray {
@@ -583,49 +814,142 @@ impl App {
         }
     }
 
-    pub fn menu_state(&self) -> MenuState {
-        MenuState {
-            paused: self.tracker.is_paused(),
-            widget_visible: self.widget.as_ref().is_some_and(|w| w.is_visible()),
-            autostart: autostart::is_enabled(),
+    /// Відкрити меню (біля іконки або біля віджета) чи закрити, якщо відкрите.
+    pub fn toggle_menu(&mut self, near: Option<RECT>) {
+        if self.menu.is_some() {
+            self.close_menu();
+            return;
+        }
+        if win::now_ms() - self.menu_closed_at < MENU_REOPEN_GUARD_MS {
+            return;
+        }
+        let anchor = match near {
+            Some(r) => Anchor::Rect(r),
+            None => Anchor::Tray(self.tray.rect_id()),
+        };
+        match Menu::create(&anchor) {
+            Ok(m) => {
+                self.menu = Some(m);
+                self.refresh_ui(false);
+            }
+            Err(e) => logf!("меню: {e}"),
         }
     }
 
-    pub fn handle_cmd(&mut self, id: usize) {
-        match id {
-            tray::cmd::PAUSE => self.toggle_pause(),
-            tray::cmd::WIDGET => {
-                let visible = self.widget.as_ref().is_some_and(|w| w.is_visible());
-                self.show_widget(!visible, true);
+    pub fn close_menu(&mut self) {
+        let Some(m) = self.menu.take() else { return };
+        self.menu_closed_at = win::now_ms();
+        unsafe {
+            // Повернути фокус вікну, з яким працювали (якщо його не забрав клік деінде).
+            if GetForegroundWindow() == m.hwnd && IsWindow(self.fg_hwnd).as_bool() {
+                let _ = SetForegroundWindow(self.fg_hwnd);
             }
-            tray::cmd::SUMMARY => {
-                self.flush();
-                let chas = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("chas.exe")));
-                if let Some(chas) = chas {
-                    let args = win::wide(&format!("/k \"\"{}\" summary\"", chas.display()));
-                    unsafe {
-                        ShellExecuteW(None, w!("open"), w!("cmd.exe"), PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL);
-                    }
-                }
-            }
-            tray::cmd::FOLDER => {
-                let dir = win::wide(&self.paths.dir.display().to_string());
-                unsafe {
-                    ShellExecuteW(None, w!("open"), PCWSTR(dir.as_ptr()), None, None, SW_SHOWNORMAL);
-                }
-            }
-            tray::cmd::RELOAD => self.reload(),
-            tray::cmd::AUTOSTART => {
-                let on = !autostart::is_enabled();
-                if !autostart::set(on) {
-                    logf!("не вдалося змінити автозапуск");
-                }
-            }
-            tray::cmd::EXIT => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
-            _ => {}
+            let _ = DestroyWindow(m.hwnd);
         }
+        if !self.widget.as_ref().is_some_and(|w| w.is_visible()) {
+            self.fonts = None; // шрифти потрібні лише для малювання
+        }
+    }
+
+    pub fn menu_hover(&mut self, p: Option<POINT>) {
+        let paused = self.tracker.is_paused();
+        let Some(m) = self.menu.as_mut() else { return };
+        let hot = p.and_then(|p| m.hit(p.x, p.y, paused));
+        if m.hover != hot {
+            m.hover = hot;
+            self.refresh_ui(false);
+        }
+    }
+
+    pub fn menu_hit_at(&self, p: POINT) -> bool {
+        self.menu.as_ref().is_some_and(|m| m.hit(p.x, p.y, self.tracker.is_paused()).is_some())
+    }
+
+    pub fn menu_click(&mut self, p: POINT) {
+        self.mark_own_input();
+        let paused = self.tracker.is_paused();
+        let Some(m) = self.menu.as_ref() else { return };
+        match m.hit(p.x, p.y, paused) {
+            Some(act) => self.menu_action(act),
+            None if !m.in_panel(p.x, p.y) => self.close_menu(),
+            None => {}
+        }
+    }
+
+    fn menu_action(&mut self, act: Act) {
+        let now = win::now_ms();
+        match act {
+            Act::OpenRoom => {
+                self.close_menu();
+                self.open_room();
+            }
+            Act::WidgetFull => self.show_widget(true, true),
+            Act::WidgetHide => self.show_widget(false, true),
+            Act::WidgetPill => {}
+            Act::Pause15 => self.pause_until(Some(now + 15 * MIN)),
+            Act::Pause60 => self.pause_until(Some(now + 60 * MIN)),
+            Act::PauseTomorrow => self.pause_until(Some(next_local_midnight(now, self.tracker.tz()))),
+            Act::Resume => self.resume(),
+            Act::Settings => {
+                self.close_menu();
+                self.open_settings();
+            }
+            Act::Exit => {
+                self.close_menu();
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+        }
+    }
+
+    /// Кімната (room.exe поруч зі збирачем) з'явиться на етапі 3; доти — підсумок дня в консолі.
+    fn open_room(&mut self) {
+        self.flush();
+        let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return };
+        let room = dir.join("room.exe");
+        unsafe {
+            if room.exists() {
+                let r = win::wide(&room.display().to_string());
+                ShellExecuteW(None, w!("open"), PCWSTR(r.as_ptr()), None, None, SW_SHOWNORMAL);
+            } else {
+                let args = win::wide(&format!("/k \"\"{}\" summary\"", dir.join("chas.exe").display()));
+                ShellExecuteW(None, w!("open"), w!("cmd.exe"), PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL);
+            }
+        }
+    }
+
+    /// Налаштування в кімнаті з'являться на етапі 3; доти — settings.json у Блокноті.
+    /// Збережені зміни збирач підхоплює сам (перевіряє файл раз на 10 с).
+    fn open_settings(&mut self) {
+        if !self.paths.settings.exists() {
+            self.save_settings();
+        }
+        let arg = win::wide(&format!("\"{}\"", self.paths.settings.display()));
+        unsafe {
+            ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(arg.as_ptr()), None, SW_SHOWNORMAL);
+        }
+    }
+
+    pub fn on_theme_change(&mut self) {
+        if self.tray.set_light(win::light_taskbar()) {
+            self.refresh_ui(false);
+        }
+    }
+
+    /// Повторний запуск (ярлик на робочому столі, коли збирач уже працює): відкрити меню.
+    pub fn on_second_launch(&mut self) {
+        if self.menu.is_none() {
+            self.menu_closed_at = 0;
+            self.toggle_menu(None);
+        }
+    }
+
+    pub fn widget_rect(&self) -> Option<RECT> {
+        let w = self.widget.as_ref()?;
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(w.hwnd, &mut r).ok()? };
+        Some(r)
     }
 
     pub fn reload(&mut self) {
@@ -645,9 +969,15 @@ impl App {
             SetTimer(self.hwnd, TIMER_FLUSH, settings.flush_interval_sec * 1000, None);
         }
         // Пауза й позиція віджета лишаються такими, як зараз у збирачі.
-        let keep = (self.settings.paused, self.settings.paused_since_ms, self.settings.widget.clone());
+        let keep = (
+            self.settings.paused,
+            self.settings.paused_since_ms,
+            self.settings.paused_until_ms,
+            self.settings.widget.clone(),
+        );
         self.settings = settings;
-        (self.settings.paused, self.settings.paused_since_ms, self.settings.widget) = keep;
+        (self.settings.paused, self.settings.paused_since_ms, self.settings.paused_until_ms, self.settings.widget) = keep;
+        self.sync_autostart();
         // Переоцінити поточне вікно: могли змінитися винятки чи правила.
         self.title_pending = Some(win::now_ms());
         self.apply_title();
@@ -671,6 +1001,7 @@ impl App {
                 let _ = UnhookWinEvent(self.name_hook);
             }
         }
+        self.close_menu();
         self.tray.remove();
         if let Some(w) = self.widget.take() {
             unsafe {
@@ -706,19 +1037,6 @@ unsafe extern "system" fn win_event(
     }
 }
 
-fn show_menu(owner: HWND) {
-    let Some(st) = with_app(|a| a.menu_state()) else { return };
-    // Меню — модальний цикл; стан у цей час не позичений.
-    let id = Tray::show_menu(owner, &st);
-    if id != 0 {
-        with_app(|a| a.handle_cmd(id));
-    }
-}
-
-fn main_hwnd() -> HWND {
-    with_app(|a| a.hwnd).unwrap_or_default()
-}
-
 unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_INPUT => {
@@ -735,6 +1053,12 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 TIMER_TITLE => {
                     with_app(|a| a.apply_title());
+                }
+                TIMER_RESUME => {
+                    with_app(|a| a.check_resume());
+                }
+                TIMER_TASKBAR => {
+                    with_app(|a| a.on_taskbar_timer());
                 }
                 _ => {}
             }
@@ -764,16 +1088,20 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_TRAY => {
             match win::loword(lparam.0 as usize) {
-                WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                WM_LBUTTONUP | WM_RBUTTONUP => {
+                    with_app(|a| a.on_tray_click());
+                }
                 _ => {}
             }
             return LRESULT(0);
         }
         WM_SHOW_WIDGET => {
-            if WIDGET_ENABLED {
-                with_app(|a| a.show_widget(true, true));
-            }
+            with_app(|a| a.on_second_launch());
             return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            // Світла/темна тема панелі завдань: «ImmersiveColorSet». Перечитати дешево — без розбору рядка.
+            with_app(|a| a.on_theme_change());
         }
         WM_DESTROY => {
             PostQuitMessage(0);
@@ -828,7 +1156,10 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 dwHoverTime: 0,
             };
             let _ = TrackMouseEvent(&mut tme);
-            with_app(|a| a.widget_hover(true));
+            with_app(|a| {
+                a.mark_own_input();
+                a.widget_hover(true);
+            });
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -836,11 +1167,18 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            with_app(|a| a.toggle_pause());
+            with_app(|a| {
+                a.mark_own_input();
+                a.toggle_pause();
+            });
             return LRESULT(0);
         }
         WM_RBUTTONUP | WM_NCRBUTTONUP => {
-            show_menu(main_hwnd());
+            with_app(|a| {
+                a.mark_own_input();
+                let r = a.widget_rect();
+                a.toggle_menu(r);
+            });
             return LRESULT(0);
         }
         WM_CONTEXTMENU => return LRESULT(0),
@@ -851,6 +1189,101 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         WM_DPICHANGED => {
             let r = *(lparam.0 as *const RECT);
             with_app(|a| a.widget_dpi_changed(&r));
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn mtime(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Курсор над одним з наших вікон (віджет, меню)?
+fn cursor_over(own: &[HWND]) -> bool {
+    unsafe {
+        let mut p = POINT::default();
+        if GetCursorPos(&mut p).is_err() {
+            return false;
+        }
+        let h = WindowFromPoint(p);
+        if h.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        own.iter().any(|o| !o.0.is_null() && *o == root)
+    }
+}
+
+/// Панель завдань і область сповіщень (там живе наша іконка).
+fn is_taskbar(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    matches!(
+        class.as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
+    )
+}
+
+unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            if win::loword(wparam.0) == WA_INACTIVE {
+                // Клік поза меню: закрити. Під час власного закриття стан зайнятий — це нормально.
+                with_app(|a| a.close_menu());
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            let p = lparam_point(lparam);
+            with_app(|a| {
+                a.mark_own_input();
+                a.menu_hover(Some(p));
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| a.menu_hover(None));
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let p = lparam_point(lparam);
+            with_app(|a| a.menu_click(p));
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let hot = with_app(|a| a.menu_hit_at(POINT { x: p.x - r.left, y: p.y - r.top })).unwrap_or(false);
+            if let Ok(c) = LoadCursorW(None, if hot { IDC_HAND } else { IDC_ARROW }) {
+                SetCursor(c);
+            }
+            return LRESULT(1);
+        }
+        WM_KEYDOWN => {
+            with_app(|a| {
+                a.mark_own_input();
+                if wparam.0 == VK_ESCAPE.0 as usize {
+                    a.close_menu();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            if let Ok(main) = FindWindowW(MAIN_CLASS, None) {
+                let _ = PostMessageW(main, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
             return LRESULT(0);
         }
         _ => {}

@@ -52,7 +52,6 @@ Name: "uk"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Ярлик на робочому столі"
-Name: "autostart"; Description: "Запускати разом з Windows (запис іде у фоні)"
 Name: "firewall"; Description: "Заборонити програмі мережу в брандмауері Windows"; Check: IsAdminInstallMode
 
 [Files]
@@ -63,13 +62,14 @@ Source: "..\SECURITY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\fonts\OFL.txt"; DestDir: "{app}\licenses"; DestName: "fonts-OFL.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\collector.exe"; Comment: "Показати віджет «Бібліотеки часу»"
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\collector.exe"; Comment: "Відкрити меню «Бібліотеки часу»"
 Name: "{autoprograms}\{#AppName} — перевірка безпеки"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoExit -ExecutionPolicy Bypass -File ""{app}\tools\audit.ps1"""; Comment: "Мережа, CPU, GPU, пам'ять, підпис"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\collector.exe"; Tasks: desktopicon; Comment: "Показати віджет «Бібліотеки часу»"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\collector.exe"; Tasks: desktopicon; Comment: "Відкрити меню «Бібліотеки часу»"
 
 [Registry]
-; Те саме значення, яке перемикає сам збирач (autostart.rs).
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BibliotekaChasu"; ValueData: """{app}\collector.exe"""; Tasks: autostart; Flags: uninsdeletevalue
+; Автозапуск вмикається за замовчуванням; вимикається в налаштуваннях (settings.json → "autostart": false),
+; і збирач сам прибирає це значення (autostart.rs). Деінсталятор видаляє його в будь-якому разі.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BibliotekaChasu"; ValueData: """{app}\collector.exe"""; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=out action=block program=""{app}\collector.exe"" enable=yes"; Flags: runhidden; Tasks: firewall

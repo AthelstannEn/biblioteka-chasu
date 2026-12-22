@@ -198,8 +198,8 @@ pub fn draw(fonts: &mut Fonts, view: &View, hover: bool, s: f32) -> Result<Optio
         Ok(Some(c))
 }
 
-/// `collector.exe --preview <папка>`: віджет у трьох станах на 100% і 150%
-/// та кіт у трьох темах — у BMP, для перевірки без запуску збирача.
+/// `collector.exe --preview <папка>`: віджет у трьох станах на 100% і 150%,
+/// меню трею, аркуш іконок трею та кіт у трьох темах — у BMP, для перевірки без запуску збирача.
 pub fn preview(dir: &std::path::Path) -> Result<()> {
     let _ = std::fs::create_dir_all(dir);
     let mut fonts = Fonts::new()?;
@@ -216,6 +216,8 @@ pub fn preview(dir: &std::path::Path) -> Result<()> {
             }
         }
     }
+    crate::menu::preview(&mut fonts, dir)?;
+    let _ = crate::tray::preview_sheet(&dir.join("tray-icons.bmp"));
     for (theme, bg, tname) in [(Theme::Evening, 0x14232B, "evening"), (Theme::Shelf, 0x6B4A2E, "shelf"), (Theme::Day, 0xEFE6D2, "day")] {
         for scale in [1.0f32, 1.25, 1.5] {
             let Some(mut c) = Canvas::new((160.0 * scale) as u32, (64.0 * scale) as u32, scale) else { continue };

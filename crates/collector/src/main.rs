@@ -4,6 +4,7 @@
 mod app;
 mod autostart;
 mod limits;
+mod menu;
 mod paint;
 mod log;
 mod paths;
@@ -16,7 +17,7 @@ mod win;
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW};
 
 fn main() {
     unsafe {
@@ -43,9 +44,13 @@ fn main() {
     log::init(paths.log.clone());
 
     let Some(_instance) = win::single_instance("Local\\BibliotekaChasu.Collector") else {
-        // Уже працює: попросити показати віджет.
+        // Уже працює (наприклад, запуск з ярлика): попросити відкрити меню й дозволити
+        // йому взяти фокус — без цього Windows не дасть фоновому процесу показати вікно поверх.
         unsafe {
             if let Ok(h) = FindWindowW(windows::core::w!("BibliotekaChasuMain"), None) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
                 let _ = PostMessageW(h, app::WM_SHOW_WIDGET, WPARAM(0), LPARAM(0));
             }
         }

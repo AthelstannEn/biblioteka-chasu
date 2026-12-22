@@ -3,10 +3,10 @@ use std::path::PathBuf;
 /// Де лежать дані. `BCH_DATA_DIR` дозволяє тестам працювати в окремій папці.
 #[derive(Clone, Debug)]
 pub struct Paths {
-    pub dir: PathBuf,
     pub db: PathBuf,
     pub settings: PathBuf,
     pub rules: PathBuf,
+    #[allow(dead_code)] // журнал пише лише збирач, не chas
     pub log: PathBuf,
 }
 
@@ -22,7 +22,6 @@ impl Paths {
             settings: dir.join("settings.json"),
             rules: dir.join("rules.json"),
             log: dir.join("collector.log"),
-            dir,
         }
     }
 }

@@ -436,18 +436,18 @@ impl Tracker {
         // Повернулися в те саме вікно після короткого відволікання (Alt+Tab туди й назад):
         // продовжуємо попередній відрізок замість нового.
         if carry.is_some() {
-            if let Some(last) = self.closed.last() {
-                if last.kind == Kind::Active
+            let tz = self.tz;
+            let same = |last: &mut Segment| {
+                last.kind == Kind::Active
                     && last.end_ms == start
                     && last.exe.as_deref() == Some(fg.exe.as_str())
                     && last.title == title
-                    && last.tz_min == self.tz
-                {
-                    let mut s = self.closed.pop().unwrap();
-                    s.end_ms = at;
-                    self.cur = Some(s);
-                    return;
-                }
+                    && last.tz_min == tz
+            };
+            if let Some(mut s) = self.closed.pop_if(same) {
+                s.end_ms = at;
+                self.cur = Some(s);
+                return;
             }
         }
         self.cur = Some(Segment {

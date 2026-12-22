@@ -32,6 +32,10 @@ pub struct Settings {
     pub retention_days: u32,
     pub paused: bool,
     pub paused_since_ms: Option<i64>,
+    /// Пауза на час (15 хв, 1 година, до завтра): коли запис продовжиться сам. None — доки не продовжать.
+    pub paused_until_ms: Option<i64>,
+    /// Запуск разом з Windows (HKCU\…\Run). Вмикається під час першого запуску.
+    pub autostart: bool,
     pub widget: WidgetSettings,
 }
 
@@ -46,6 +50,8 @@ impl Default for Settings {
             retention_days: 90,
             paused: false,
             paused_since_ms: None,
+            paused_until_ms: None,
+            autostart: true,
             widget: WidgetSettings::default(),
         }
     }
@@ -106,5 +112,7 @@ mod tests {
         assert!(s.store_titles);
         assert!(!s.count_keys);
         assert_eq!(s.retention_days, 90);
+        assert!(s.autostart);
+        assert_eq!(s.paused_until_ms, None);
     }
 }

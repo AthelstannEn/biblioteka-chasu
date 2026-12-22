@@ -136,8 +136,8 @@ impl Rules {
             if p.process.is_none() && p.title.is_none() {
                 return false;
             }
-            let proc_ok = p.process.as_deref().map_or(true, |pp| self.process_matches(pp, exe));
-            let title_ok = p.title.as_deref().map_or(true, |tp| title.is_some_and(|t| glob_match(tp, t)));
+            let proc_ok = p.process.as_deref().is_none_or(|pp| self.process_matches(pp, exe));
+            let title_ok = p.title.as_deref().is_none_or(|tp| title.is_some_and(|t| glob_match(tp, t)));
             proc_ok && title_ok
         })
     }

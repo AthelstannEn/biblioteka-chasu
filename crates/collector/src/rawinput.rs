@@ -23,6 +23,14 @@ const OTHER_DOWN: u16 = 0x0004 | 0x0010 | 0x0040 | 0x0100; // права, сер
 const WHEEL: u16 = 0x0400;
 const HWHEEL: u16 = 0x0800;
 
+/// Результат розбору однієї події.
+#[derive(Default)]
+pub struct Raw {
+    pub counts: Option<InputCounts>,
+    /// Подія над нашим віджетом чи меню: не рахується й не виводить з неактивності.
+    pub own: bool,
+}
+
 #[derive(Default)]
 pub struct InputState {
     press_pos: Option<POINT>,
@@ -69,8 +77,16 @@ impl InputState {
         InputCounts { moves: was as u32, ..Default::default() }
     }
 
-    /// Розбір одного WM_INPUT. Рух миші без кнопок повертає None якомога швидше.
-    pub fn handle(&mut self, lparam: LPARAM, count_mouse: bool, count_keys: bool) -> Option<InputCounts> {
+    /// Розбір одного WM_INPUT. `is_own(keyboard)` каже, чи подія стосується наших вікон
+    /// (віджет, меню): така не рахується. Для руху без кнопок вона питається лише з `check_moves`.
+    pub fn handle(
+        &mut self,
+        lparam: LPARAM,
+        count_mouse: bool,
+        count_keys: bool,
+        check_moves: bool,
+        is_own: &dyn Fn(bool) -> bool,
+    ) -> Raw {
         let mut raw = RAWINPUT::default();
         let mut size = std::mem::size_of::<RAWINPUT>() as u32;
         let got = unsafe {
@@ -83,14 +99,24 @@ impl InputState {
             )
         };
         if got == u32::MAX || got == 0 {
-            return None;
+            return Raw::default();
         }
         let mut c = InputCounts::default();
         match raw.header.dwType {
-            RIM_TYPEMOUSE if count_mouse => {
+            RIM_TYPEMOUSE => {
                 let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
                 if flags == 0 {
-                    return None; // просто рух
+                    // Просто рух.
+                    return Raw { counts: None, own: check_moves && is_own(false) };
+                }
+                if is_own(false) {
+                    if flags & LEFT_UP != 0 {
+                        self.press_pos = None;
+                    }
+                    return Raw { counts: None, own: true };
+                }
+                if !count_mouse {
+                    return Raw::default();
                 }
                 if flags & LEFT_DOWN != 0 {
                     self.press_pos = cursor();
@@ -123,16 +149,22 @@ impl InputState {
                     self.scroll_accum %= 120;
                 }
             }
-            RIM_TYPEKEYBOARD if count_keys => {
+            RIM_TYPEKEYBOARD => {
+                if is_own(true) {
+                    return Raw { counts: None, own: true };
+                }
+                if !count_keys {
+                    return Raw::default();
+                }
                 // Лише прапорець відпускання. VKey і MakeCode не читаємо.
                 let flags = unsafe { raw.data.keyboard.Flags };
                 if flags & RI_KEY_BREAK != 0 {
                     c.keys += 1;
                 }
             }
-            _ => return None,
+            _ => return Raw::default(),
         }
-        (!c.is_zero()).then_some(c)
+        Raw { counts: (!c.is_zero()).then_some(c), own: false }
     }
 }
 

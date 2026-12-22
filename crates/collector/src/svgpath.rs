@@ -73,7 +73,7 @@ pub fn parse(d: &str) -> Vec<Cmd> {
         let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
         match c.to_ascii_uppercase() {
             'M' => {
-                for (k, p) in n.chunks_exact(2).enumerate() {
+                for (k, p) in n.as_chunks::<2>().0.iter().enumerate() {
                     let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
                     x = ox + p[0];
                     y = oy + p[1];
@@ -87,7 +87,7 @@ pub fn parse(d: &str) -> Vec<Cmd> {
                 }
             }
             'L' => {
-                for p in n.chunks_exact(2) {
+                for p in n.as_chunks::<2>().0 {
                     let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
                     x = ox + p[0];
                     y = oy + p[1];
@@ -107,7 +107,7 @@ pub fn parse(d: &str) -> Vec<Cmd> {
                 }
             }
             'Q' => {
-                for p in n.chunks_exact(4) {
+                for p in n.as_chunks::<4>().0 {
                     let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
                     let q = Cmd::Quad(ox + p[0], oy + p[1], ox + p[2], oy + p[3]);
                     x = ox + p[2];
@@ -116,7 +116,7 @@ pub fn parse(d: &str) -> Vec<Cmd> {
                 }
             }
             'C' => {
-                for p in n.chunks_exact(6) {
+                for p in n.as_chunks::<6>().0 {
                     let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
                     out.push(Cmd::Cubic(ox + p[0], oy + p[1], ox + p[2], oy + p[3], ox + p[4], oy + p[5]));
                     x = ox + p[4];
