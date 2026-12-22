@@ -5,7 +5,7 @@
 //! Опитування вікна немає: таймер раз на 10 с лише перевіряє неактивність,
 //! сон і північ.
 
-use crate::gfx::{self, Gfx};
+use crate::paint::{self, Fonts};
 use crate::paths::Paths;
 use crate::procinfo::{self, ProcCache};
 use crate::rawinput::InputState;
@@ -33,8 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const MAIN_CLASS: PCWSTR = w!("BibliotekaChasuMain");
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
-/// Віджет (усі три вигляди) з'явиться на етапі 4; до того код є, але вимкнений.
-const WIDGET_ENABLED: bool = false;
+/// Повний віджет 240×120 уже працює; згорнутий вигляд, прилипання до країв і
+/// приховування під повноекранною програмою — етап 4.
+const WIDGET_ENABLED: bool = true;
 
 const TIMER_TICK: usize = 1;
 const TIMER_FLUSH: usize = 2;
@@ -79,7 +80,7 @@ pub struct App {
     db: Db,
     tracker: Tracker,
     /// Direct2D потрібен лише віджету; без віджета звільняється після малювання іконок.
-    gfx: Option<Gfx>,
+    fonts: Option<Fonts>,
     tray: Tray,
     widget: Option<Widget>,
     hwnd: HWND,
@@ -156,7 +157,6 @@ pub fn run(paths: Paths) -> Result<(), String> {
         let paused_since = settings.paused.then(|| settings.paused_since_ms.unwrap_or(now));
         let tracker = Tracker::new(tracker_config(&settings), now, win::mono_ms(), tz, paused_since);
         let tray = Tray::new(hwnd);
-        let gfx: Option<Gfx> = None;
 
         let mut hooks = Vec::new();
         for (a, b) in [(EVENT_FOREGROUND, EVENT_FOREGROUND), (EVENT_MOVESIZESTART, EVENT_MOVESIZEEND)] {
@@ -180,7 +180,7 @@ pub fn run(paths: Paths) -> Result<(), String> {
             rules,
             db,
             tracker,
-            gfx,
+            fonts: None,
             tray,
             widget: None,
             hwnd,
@@ -543,7 +543,7 @@ impl App {
                     let cat = self.rules.category(m.category);
                     (
                         cat.map_or_else(|| "Інше".to_string(), |c| c.name.clone()),
-                        cat.map_or(0xA3AFBA, |c| gfx::parse_hex(&c.color)),
+                        cat.map_or(0xA3AFBA, |c| paint::parse_hex(&c.color)),
                     )
                 }
                 None => ("Очікую вікно".to_string(), 0xA3AFBA),
@@ -571,12 +571,12 @@ impl App {
             format!("Бібліотека часу — {} активно", view.time)
         };
         self.tray.update(view.awake, &tip, force_tray);
-        if self.widget.as_ref().is_some_and(|w| w.is_visible() || force_tray) && self.gfx.is_none() {
-            self.gfx = Gfx::new().ok();
+        if self.widget.as_ref().is_some_and(|w| w.is_visible() || force_tray) && self.fonts.is_none() {
+            self.fonts = Fonts::new().ok();
         }
-        if let (Some(w), Some(g)) = (self.widget.as_mut(), self.gfx.as_ref()) {
+        if let (Some(w), Some(f)) = (self.widget.as_mut(), self.fonts.as_mut()) {
             if w.is_visible() || force_tray {
-                if let Err(e) = w.render(g, &view) {
+                if let Err(e) = w.render(f, &view) {
                     logf!("малювання віджета: {e}");
                 }
             }
@@ -803,6 +803,15 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             return LRESULT(if inside { HTCLIENT as isize } else { HTCAPTION as isize });
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        // Запит закрити ззовні (taskkill, менеджери задач) стосується всієї програми:
+        // передаємо головному вікну, щоб записати останній пакет і вийти коректно.
+        // Інакше DefWindowProc знищив би лише віджет, а збирач лишився б без нього.
+        WM_CLOSE => {
+            if let Ok(main) = FindWindowW(MAIN_CLASS, None) {
+                let _ = PostMessageW(main, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
         WM_SETCURSOR => {
             if win::loword(lparam.0 as usize) == HTCLIENT {
                 if let Ok(c) = LoadCursorW(None, IDC_HAND) {

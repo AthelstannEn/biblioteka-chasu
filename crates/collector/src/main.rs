@@ -3,7 +3,7 @@
 
 mod app;
 mod autostart;
-mod gfx;
+mod paint;
 mod log;
 mod paths;
 mod procinfo;
@@ -25,6 +25,17 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--export-icons") {
         let dir = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| "assets/icons".into());
         let code = if tray::export_icons(&dir).is_ok() { 0 } else { 1 };
+        std::process::exit(code);
+    }
+    if args.get(1).map(String::as_str) == Some("--preview") {
+        let dir = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| "preview".into());
+        let code = match widget::preview(&dir) {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = std::fs::write(dir.join("preview-error.txt"), format!("{e:?}"));
+                1
+            }
+        };
         std::process::exit(code);
     }
     let paths = paths::Paths::resolve();

@@ -16,16 +16,13 @@ path = "src/bin/chas.rs"
 [dependencies]
 chas-core = { path = "../core" }
 serde_json.workspace = true
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
 [dependencies.windows]
 version = "0.58"
 features = [
-    "Foundation_Numerics",
     "Win32_Foundation",
-    "Win32_Graphics_Direct2D",
-    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_LibraryLoader",

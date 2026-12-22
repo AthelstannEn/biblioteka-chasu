@@ -1,13 +1,12 @@
 //! Міні-віджет 240×120: шароване вікно (UpdateLayeredWindow), намальоване
-//! Direct2D. Не забирає фокус (WS_EX_NOACTIVATE), тож не псує облік вікон.
+//! tiny-skia + DirectWrite (див. paint.rs). Не забирає фокус (WS_EX_NOACTIVATE), тож не псує облік вікон.
 //! Перетягується за будь-яке місце, крім кнопки.
 
-use crate::gfx::{self, Canvas, Gfx};
+use crate::paint::{self, Canvas, Fonts, TextStyle, Theme};
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, MONITORINFO,
-    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -155,82 +154,76 @@ impl Widget {
     }
 
     /// Перемалювати, лише якщо щось змінилося.
-    pub fn render(&mut self, gfx: &Gfx, view: &View) -> Result<()> {
+    pub fn render(&mut self, fonts: &mut Fonts, view: &View) -> Result<()> {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
         let key = (view.clone(), dpi, self.hover);
         if self.last.as_ref() == Some(&key) {
             return Ok(());
         }
-        let (wpx, hpx) = self.size_px();
-        let canvas = Canvas::new(gfx, wpx, hpx, dpi as f32)?;
-        let rt = &canvas.rt;
-        unsafe {
-            rt.BeginDraw();
-            rt.Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            rt.SetTransform(&gfx::matrix(1.0, 0.0, 0.0));
-            gfx::fill_round(rt, gfx::rect(0.0, 0.0, W, H), 14.0, 0x14232B)?;
-
-            // Кіт: полотно 76×64 у точці (12, 10).
-            gfx::draw_cat(gfx, rt, gfx::matrix(1.0, 12.0, 10.0), view.awake)?;
-            rt.SetTransform(&gfx::matrix(1.0, 0.0, 0.0));
-
-            // Час і підпис.
-            let big = gfx.text_format("Podkova", 700, 32.0)?;
-            let small = gfx.text_format("Nunito", 700, 12.0)?;
-            gfx::draw_text(rt, &big, &view.time, gfx::rect(96.0, 16.0, 182.0, 52.0), 0xF6EAD2)?;
-            gfx::draw_text(rt, &small, "активно", gfx::rect(96.0, 50.0, 182.0, 66.0), 0xB9C6C2)?;
-
-            // Кнопка паузи / продовження.
-            let btn_color = if self.hover { 0xF5C566 } else { 0xF0B64A };
-            gfx::fill_round(rt, gfx::rect(BTN.0, BTN.1, BTN.2, BTN.3), 12.0, btn_color)?;
-            rt.SetTransform(&gfx::matrix(1.0, BTN.0 + 12.0, BTN.1 + 12.0));
-            let sym = if view.paused { "M5 3l12 7-12 7z" } else { "M4 3h4v14H4zM12 3h4v14h-4z" };
-            gfx::fill_svg(gfx, rt, sym, 0x241708)?;
-            rt.SetTransform(&gfx::matrix(1.0, 0.0, 0.0));
-
-            // Рядок стану.
-            gfx::fill_round(rt, gfx::rect(12.0, 82.0, 228.0, 110.0), 8.0, 0x20363F)?;
-            gfx::fill_round(rt, gfx::rect(20.0, 91.0, 30.0, 101.0), 3.0, view.dot)?;
-            let line = gfx.text_format("Nunito", 800, 13.0)?;
-            let trimmed = trim_to(&view.line, 26);
-            gfx::draw_text(rt, &line, &trimmed, gfx::rect(38.0, 86.0, 222.0, 106.0), 0xF6EAD2)?;
-
-            rt.EndDraw(None, None)?;
-
-            let pos = self.position();
-            let pt = POINT { x: pos.0, y: pos.1 };
-            let size = SIZE { cx: wpx, cy: hpx };
-            let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(
-                self.hwnd,
-                None,
-                Some(&pt),
-                Some(&size),
-                canvas.dc,
-                Some(&src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )?;
-        }
+        let Some(c) = draw(fonts, view, self.hover, dpi as f32 / 96.0)? else { return Ok(()) };
+        let (x, y) = self.position();
+        paint::present_layered(self.hwnd, &c, x, y)?;
         self.last = Some(key);
         Ok(())
     }
 }
 
-/// Обрізати довгий рядок до `max` символів з «…».
-fn trim_to(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(max - 1).collect();
-        t.push('…');
-        t
+/// Намалювати віджет у полотно з масштабом `s` (1.0 = 96 DPI).
+pub fn draw(fonts: &mut Fonts, view: &View, hover: bool, s: f32) -> Result<Option<Canvas>> {
+        let Some(mut c) = Canvas::new((W * s).round() as u32, (H * s).round() as u32, s) else { return Ok(None) };
+
+        // Розміщення — як у макеті «Міні-віджет» (flex, padding 10/12, gap 8).
+        c.round_rect(0.0, 0.0, W, H, 14.0, 0x14232B);
+        paint::draw_cat(&mut c, 12.0, 10.0, 1.0, view.awake, Theme::Evening);
+
+        let time = TextStyle { family: "Podkova", weight: 700, size: 32.0, line_height: 32.0, color: 0xF6EAD2 };
+        let small = TextStyle { family: "Nunito", weight: 700, size: 12.0, line_height: 16.2, color: 0xB9C6C2 };
+        // Блок «час + підпис» (32 + 16,2) по центру рядка висотою 64.
+        let top = 10.0 + (64.0 - 48.2) / 2.0;
+        fonts.draw(&mut c, &time, &view.time, 96.0, top, 182.0)?;
+        fonts.draw(&mut c, &small, "активно", 96.0, top + 32.0, 182.0)?;
+
+        let btn_color = if hover { 0xF5C566 } else { 0xF0B64A };
+        c.round_rect(BTN.0, BTN.1, BTN.2, BTN.3, 12.0, btn_color);
+        let sym = if view.paused { "M5 3l12 7-12 7z" } else { "M4 3h4v14H4zM12 3h4v14h-4z" };
+        c.svg_fill(sym, 0x241708, BTN.0 + 12.0, BTN.1 + 12.0);
+
+        // Рядок стану: 82..110, крапка, текст з «…», стрілка згортання (30×28 праворуч).
+        c.round_rect(12.0, 82.0, 228.0, 110.0, 8.0, 0x20363F);
+        c.round_rect(20.0, 91.0, 30.0, 101.0, 3.0, view.dot);
+        let line = TextStyle { family: "Nunito", weight: 800, size: 13.0, line_height: 17.55, color: 0xF6EAD2 };
+        let text = fonts.ellipsize(&line, &view.line, 190.0 - 38.0);
+        fonts.draw(&mut c, &line, &text, 38.0, 82.0 + (28.0 - 17.55) / 2.0, 190.0)?;
+        c.svg_line("M3 5l4 4 4-4", 0xF6EAD2, 2.0, 206.0, 89.0);
+        Ok(Some(c))
+}
+
+/// `collector.exe --preview <папка>`: віджет у трьох станах на 100% і 150%
+/// та кіт у трьох темах — у BMP, для перевірки без запуску збирача.
+pub fn preview(dir: &std::path::Path) -> Result<()> {
+    let _ = std::fs::create_dir_all(dir);
+    let mut fonts = Fonts::new()?;
+    let states = [
+        ("live", View { time: "3:37".into(), awake: true, paused: false, line: "Документи і ТЗ".into(), dot: 0xE8AE35 }),
+        ("idle", View { time: "3:37".into(), awake: false, paused: false, line: "Неактивно 12 хв".into(), dot: 0xA3AFBA }),
+        ("paused", View { time: "3:37".into(), awake: false, paused: true, line: "Запис на паузі з 13:15".into(), dot: 0xF6EAD2 }),
+        ("long", View { time: "10:05".into(), awake: true, paused: false, line: "Дуже довга назва вікна, що не влазить у рядок".into(), dot: 0x4C98C4 }),
+    ];
+    for scale in [1.0f32, 1.5] {
+        for (name, v) in &states {
+            if let Some(c) = draw(&mut fonts, v, false, scale)? {
+                let _ = paint::save_bmp(&c, &dir.join(format!("widget-{name}-{}.bmp", (scale * 100.0) as i32)));
+            }
+        }
     }
+    for (theme, bg, tname) in [(Theme::Evening, 0x14232B, "evening"), (Theme::Shelf, 0x6B4A2E, "shelf"), (Theme::Day, 0xEFE6D2, "day")] {
+        for scale in [1.0f32, 1.25, 1.5] {
+            let Some(mut c) = Canvas::new((160.0 * scale) as u32, (64.0 * scale) as u32, scale) else { continue };
+            c.round_rect(0.0, 0.0, 160.0, 64.0, 0.0, bg);
+            paint::draw_cat(&mut c, 0.0, 0.0, 1.0, true, theme);
+            paint::draw_cat(&mut c, 80.0, 0.0, 1.0, false, theme);
+            let _ = paint::save_bmp(&c, &dir.join(format!("cat-{tname}-{}.bmp", (scale * 100.0) as i32)));
+        }
+    }
+    Ok(())
 }

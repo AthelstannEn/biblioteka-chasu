@@ -1,6 +1,6 @@
 //! Іконка в треї й меню.
 
-use crate::gfx::{self, Canvas, Gfx};
+use crate::paint::{self, Canvas};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::*;
@@ -94,6 +94,7 @@ impl Tray {
                 let _ = AppendMenuW(menu, flags, id, windows::core::PCWSTR(wtext.as_ptr()));
             };
             item(cmd::PAUSE, if st.paused { "Продовжити запис" } else { "Поставити запис на паузу" }, false);
+            item(cmd::WIDGET, if st.widget_visible { "Сховати віджет" } else { "Показати віджет" }, false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             item(cmd::SUMMARY, "Підсумок дня в консолі", false);
             item(cmd::FOLDER, "Відкрити папку даних", false);
@@ -197,30 +198,18 @@ fn write_ico(path: &std::path::Path, images: &[(i32, Vec<u8>)]) -> std::io::Resu
 
 /// `collector.exe --export-icons <папка>`: намалювати іконки трею з кота з дизайну.
 /// Запускається під час розробки; результат лежить у assets/icons.
-pub fn export_icons(dir: &std::path::Path) -> windows::core::Result<()> {
-    let gfx = Gfx::new()?;
-    let _ = std::fs::create_dir_all(dir);
+pub fn export_icons(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     for (name, awake) in [("tray-awake.ico", true), ("tray-sleep.ico", false)] {
         let mut images = Vec::new();
         for size in ICON_SIZES {
-            let canvas = Canvas::new(&gfx, size, size, 96.0)?;
-            unsafe {
-                let rt = &canvas.rt;
-                rt.BeginDraw();
-                rt.Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                }));
-                // Полотно кота 76×64; беремо область 4..72 × 2..66.
-                let s = size as f32 / 68.0;
-                gfx::draw_cat(&gfx, rt, gfx::matrix(s, -4.0 * s, (size as f32 - 64.0 * s) / 2.0 - 2.0 * s), awake)?;
-                rt.EndDraw(None, None)?;
-            }
-            images.push((size, canvas.straight_alpha_pixels()));
+            let mut c = Canvas::new(size as u32, size as u32, 1.0).ok_or(std::io::ErrorKind::Other)?;
+            // Полотно кота 76×64; беремо область 4..72 × 2..66.
+            let s = size as f32 / 68.0;
+            paint::draw_cat_classic(&mut c, -4.0 * s, (size as f32 - 64.0 * s) / 2.0 - 2.0 * s, s, awake);
+            images.push((size, c.bgra_straight()));
         }
-        write_ico(&dir.join(name), &images).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        write_ico(&dir.join(name), &images)?;
     }
     Ok(())
 }
