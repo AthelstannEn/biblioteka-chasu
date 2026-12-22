@@ -9,6 +9,7 @@
   3. Ресурси за N секунд: CPU, відеокарта (GPU), пам'ять — ознаки майнінгу.
   4. Межі від Windows: процес у Job Object, найнижчий пріоритет (режим ефективності).
   5. Цілісність: SHA-256 і цифровий підпис exe — для звірки з опублікованими.
+  6. Кімната (якщо відкрита): з'єднання room.exe і його процесів WebView2 (msedgewebview2.exe).
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\audit.ps1
@@ -132,8 +133,50 @@ if (-not $proc) {
     Add-Result "Дочірні процеси" ($children.Count -eq 0) $(if ($children) { $children -join ", " } else { "немає" })
 }
 
+# ---------------------------------------------------------------- 6. кімната
+# room.exe показує інтерфейс через WebView2: його сторінки працюють в окремих процесах
+# msedgewebview2.exe. Перевіряємо з'єднання всього дерева процесів кімнати.
+function Get-RoomTree {
+    $all = Get-CimInstance Win32_Process
+    $ids = @($all | Where-Object Name -eq "room.exe" | ForEach-Object ProcessId)
+    $i = 0
+    while ($i -lt $ids.Count) {
+        $ids += @($all | Where-Object { $_.ParentProcessId -eq $ids[$i] } | ForEach-Object ProcessId)
+        $i++
+    }
+    $ids | Sort-Object -Unique
+}
+$roomExe = Join-Path $Dir "room.exe"
+if (Test-Path $roomExe) {
+    $imp = Get-PeImports $roomExe
+    $net = $imp | Where-Object { $netDlls -contains $_ }
+    Add-Result "Імпорти room.exe" $(if ($net) { $null } else { $true }) $(if ($net) { "довідково: системні " + ($net -join ", ") + " (Tauri/WebView2); важать живі з'єднання нижче" } else { "немає мережевих бібліотек" })
+}
+$tree = @(Get-RoomTree)
+if (-not $tree.Count) {
+    Add-Result "Кімната (room.exe)" $null "не відкрита — відкрийте кімнату й запустіть перевірку ще раз, щоб перевірити й її"
+} else {
+    $sec = [Math]::Min($Seconds, 30)
+    Write-Host "Спостерігаю за кімнатою (процесів: $($tree.Count)) $sec с..."
+    $rt = @{}; $ru = @{}; $maxMem = 0
+    $end = (Get-Date).AddSeconds($sec)
+    while ((Get-Date) -lt $end) {
+        $tree = @(Get-RoomTree)
+        foreach ($p in $tree) {
+            Get-NetTCPConnection -OwningProcess $p -ErrorAction SilentlyContinue | ForEach-Object { $rt["PID $p $($_.RemoteAddress):$($_.RemotePort) $($_.State)"] = 1 }
+            Get-NetUDPEndpoint -OwningProcess $p -ErrorAction SilentlyContinue | ForEach-Object { $ru["PID $p $($_.LocalAddress):$($_.LocalPort)"] = 1 }
+        }
+        $mem = ($tree | ForEach-Object { (Get-Process -Id $_ -ErrorAction SilentlyContinue).PrivateMemorySize64 } | Measure-Object -Sum).Sum
+        $maxMem = [Math]::Max($maxMem, [double]$mem)
+        Start-Sleep -Seconds 2
+    }
+    Add-Result "Кімната: з'єднання TCP" ($rt.Count -eq 0) $(if ($rt.Count) { $rt.Keys -join "; " } else { "жодного за $sec с (процесів: $($tree.Count))" })
+    Add-Result "Кімната: порти UDP" ($ru.Count -eq 0) $(if ($ru.Count) { $ru.Keys -join "; " } else { "жодного за $sec с" })
+    Add-Result "Кімната: пам'ять" $null ("приватна пам'ять усіх процесів до {0:N0} МБ (WebView2); закриття вікна звільняє її" -f ($maxMem / 1MB))
+}
+
 # ---------------------------------------------------------------- 5. цілісність
-foreach ($exe in "collector.exe", "chas.exe") {
+foreach ($exe in "collector.exe", "chas.exe", "room.exe") {
     $p = Join-Path $Dir $exe
     if (-not (Test-Path $p)) { continue }
     $h = (Get-FileHash $p -Algorithm SHA256).Hash

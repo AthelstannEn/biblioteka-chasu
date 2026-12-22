@@ -17,6 +17,24 @@ impl Default for WidgetSettings {
     }
 }
 
+/// Вигляд кімнати (room.exe). Збирач ці поля лише зберігає.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RoomSettings {
+    /// Полум'я, кіт і бібліотекар рухаються.
+    pub motion: bool,
+    /// Вечір і день за часом доби (вечір після 18:00 і до 7:00).
+    pub auto_mood: bool,
+    /// Якщо auto_mood вимкнено: "evening" або "day".
+    pub mood: String,
+}
+
+impl Default for RoomSettings {
+    fn default() -> Self {
+        RoomSettings { motion: true, auto_mood: true, mood: "evening".into() }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -37,6 +55,7 @@ pub struct Settings {
     /// Запуск разом з Windows (HKCU\…\Run). Вмикається під час першого запуску.
     pub autostart: bool,
     pub widget: WidgetSettings,
+    pub room: RoomSettings,
 }
 
 impl Default for Settings {
@@ -53,6 +72,7 @@ impl Default for Settings {
             paused_until_ms: None,
             autostart: true,
             widget: WidgetSettings::default(),
+            room: RoomSettings::default(),
         }
     }
 }

@@ -102,6 +102,12 @@ impl Rules {
         }
     }
 
+    /// Зберегти правила (кімната). Запис атомарний: збирач ніколи не прочитає півфайлу.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        crate::settings::write_atomic(path, text.as_bytes())
+    }
+
     pub fn is_browser(&self, exe: &str) -> bool {
         self.browsers.iter().any(|b| b.eq_ignore_ascii_case(exe))
     }

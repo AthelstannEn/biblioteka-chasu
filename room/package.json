@@ -1,0 +1,18 @@
+{
+  "name": "biblioteka-chasu-room",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "description": "Інтерфейс кімнати «Бібліотеки часу» (вбудовується в room.exe).",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}

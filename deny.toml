@@ -15,6 +15,9 @@ allow = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
+    # Кімната (Tauri): cssparser, selectors, dom_query (розбір HTML під час збірки), option-ext.
+    # MPL-2.0 — слабкий копілефт на рівні файлів: ми їх не змінюємо, вихідний код є на crates.io.
+    "MPL-2.0",
 ]
 
 # Наші власні крейти не публікуються на crates.io (publish = false).

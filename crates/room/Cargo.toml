@@ -1,0 +1,32 @@
+[package]
+name = "room"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Бібліотека часу: кімната — перегляд даних (база лише на читання, без мережі)"
+
+[[bin]]
+name = "room"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chas-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+# custom-protocol: інтерфейс вбудовано в exe і віддається через tauri://, без дев-сервера й мережі.
+tauri = { version = "2", features = ["custom-protocol"] }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_WindowsAndMessaging",
+]

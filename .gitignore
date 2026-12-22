@@ -9,3 +9,4 @@ dist/
 /measurements/*.csv
 .vscode/
 .idea/
+/crates/room/gen/

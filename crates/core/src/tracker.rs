@@ -295,6 +295,18 @@ impl Tracker {
         self.on_activity_check(now, last_input);
     }
 
+    /// Розрізати поточний відрізок у `now`: усе до `now` стає закритим, новий шматок
+    /// ще не записаний у БД. Потрібно перед видаленням за період, що зачіпає поточний відрізок.
+    pub fn split_now(&mut self, now: i64) {
+        let kind = self.kind();
+        let had = self.cur.is_some();
+        self.close_cur(now);
+        self.carry = None;
+        if had {
+            self.reopen(now, kind, Reason::Split);
+        }
+    }
+
     /// Завершення роботи: закрити поточний відрізок.
     pub fn shutdown(&mut self, now: i64) {
         self.close_cur(now);
@@ -824,6 +836,33 @@ mod tests {
         let segs = db.segments_overlapping(0, i64::MAX).unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].end_ms, flushed_at);
+        assert_eq!(segs[0].dur(), 2 * MIN);
+    }
+
+    #[test]
+    fn delete_during_open_segment_is_not_written_back() {
+        // Так робить збирач на команду кімнати «delete»: розрізати, записати закрите, видалити.
+        use crate::db::Db;
+        let mut db = Db::open_memory().unwrap();
+        let mut s = Sim::new();
+        s.fg("WINWORD.EXE", "ТЗ.docx");
+        let start = s.now;
+        s.work(5 * MIN);
+        let b = s.t.take_flush(s.now);
+        let id = db.write_batch(&b.closed, b.open.as_ref(), &[]).unwrap();
+        s.t.set_open_id(id);
+        s.work(MIN);
+        s.t.split_now(s.now);
+        let b = s.t.take_flush(s.now);
+        db.write_batch(&b.closed, None, &[]).unwrap();
+        db.delete_range(start, s.now).unwrap();
+        assert!(db.segments_overlapping(0, i64::MAX).unwrap().is_empty());
+        // Робота триває: наступний пакет пише лише новий час.
+        s.work(2 * MIN);
+        let b = s.t.take_flush(s.now);
+        db.write_batch(&b.closed, b.open.as_ref(), &[]).unwrap();
+        let segs = db.segments_overlapping(0, i64::MAX).unwrap();
+        assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].dur(), 2 * MIN);
     }
 

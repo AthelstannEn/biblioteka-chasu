@@ -35,6 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const MAIN_CLASS: PCWSTR = w!("BibliotekaChasuMain");
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
+/// Позначка команд від room.exe у WM_COPYDATA («BCH1»).
+pub const IPC_MAGIC: usize = 0x4243_4831;
 /// Повний віджет 240×120 уже працює; згорнутий вигляд, прилипання до країв і
 /// приховування під повноекранною програмою — етап 4.
 const WIDGET_ENABLED: bool = true;
@@ -508,11 +510,17 @@ impl App {
     }
 
     pub fn flush(&mut self) {
+        self.flush_with(true);
+    }
+
+    /// `with_open = false`: записати лише закриті відрізки, поточний лишається поза БД.
+    fn flush_with(&mut self, with_open: bool) {
         let now = win::now_ms();
         let batch = self.tracker.take_flush(now);
         let inputs: Vec<MinuteInputs> =
             std::mem::take(&mut self.minutes).into_iter().map(|(m, (tz, c))| (m, tz, c)).collect();
-        match self.db.write_batch(&batch.closed, batch.open.as_ref(), &inputs) {
+        let open = if with_open { batch.open } else { None };
+        match self.db.write_batch(&batch.closed, open.as_ref(), &inputs) {
             Ok(id) => {
                 self.tracker.set_open_id(id);
                 self.last_flush = now;
@@ -611,6 +619,63 @@ impl App {
         self.save_settings();
         self.flush();
         self.refresh_ui(false);
+    }
+
+    /// Команда від кімнати (WM_COPYDATA): pause, resume, delete, reload. Усе інше відкидається.
+    pub fn on_ipc(&mut self, cmd: &str) -> bool {
+        let now = win::now_ms();
+        let mut it = cmd.split_ascii_whitespace();
+        let ok = match (it.next(), it.next().map(str::parse::<i64>), it.next().map(str::parse::<i64>), it.next()) {
+            (Some("pause"), Some(Ok(0)), None, None) => {
+                self.pause_until(None);
+                true
+            }
+            (Some("pause"), Some(Ok(until)), None, None) if until > now && until < now + 7 * DAY => {
+                self.pause_until(Some(until));
+                true
+            }
+            (Some("resume"), None, None, None) => {
+                if self.tracker.is_paused() {
+                    self.resume();
+                }
+                true
+            }
+            (Some("delete"), Some(Ok(from)), Some(Ok(to)), None) => self.delete_period(from, to),
+            // Кімната змінила settings.json чи rules.json: перечитати зараз, а не за наступним тактом.
+            (Some("reload"), None, None, None) => {
+                self.check_config_files();
+                true
+            }
+            _ => false,
+        };
+        logf!("кімната: {cmd} — {}", if ok { "виконано" } else { "відхилено" });
+        ok
+    }
+
+    /// Видалити записи за [from, to). Майбутнє не чіпаємо: межа — зараз.
+    fn delete_period(&mut self, from: i64, to: i64) -> bool {
+        let now = win::now_ms();
+        let to = to.min(now);
+        if from < 0 || to <= from {
+            return false;
+        }
+        // Поточний відрізок розрізаємо в «зараз» і записуємо лише закриту частину,
+        // щоб наступний пакет не повернув у БД щойно видалене.
+        self.tracker.split_now(now);
+        self.flush_with(false);
+        let ok = match self.db.delete_range(from, to) {
+            Ok(n) => {
+                logf!("видалено за період: {n} відрізків");
+                true
+            }
+            Err(e) => {
+                logf!("видалення за період: {e}");
+                false
+            }
+        };
+        self.refresh_today(now);
+        self.refresh_ui(false);
+        ok
     }
 
     /// Таймер на кінець паузи. Після сну WM_TIMER може запізнитися — тоді спрацює on_tick.
@@ -904,24 +969,17 @@ impl App {
     }
 
     /// Кімната (room.exe поруч зі збирачем) з'явиться на етапі 3; доти — підсумок дня в консолі.
+    /// Кімната лежить поруч зі збирачем. Якщо її немає (збірка без room.exe) — підсумок у консолі.
     fn open_room(&mut self) {
-        self.flush();
-        let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return };
-        let room = dir.join("room.exe");
-        unsafe {
-            if room.exists() {
-                let r = win::wide(&room.display().to_string());
-                ShellExecuteW(None, w!("open"), PCWSTR(r.as_ptr()), None, None, SW_SHOWNORMAL);
-            } else {
-                let args = win::wide(&format!("/k \"\"{}\" summary\"", dir.join("chas.exe").display()));
-                ShellExecuteW(None, w!("open"), w!("cmd.exe"), PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL);
-            }
-        }
+        self.launch_room(None);
     }
 
-    /// Налаштування в кімнаті з'являться на етапі 3; доти — settings.json у Блокноті.
-    /// Збережені зміни збирач підхоплює сам (перевіряє файл раз на 10 с).
+    /// Налаштування відкриваються в кімнаті; без неї — settings.json у Блокноті.
+    /// Збережені зміни збирач підхоплює сам (перевіряє файл раз на 10 с) або за командою кімнати.
     fn open_settings(&mut self) {
+        if self.launch_room(Some("--settings")) {
+            return;
+        }
         if !self.paths.settings.exists() {
             self.save_settings();
         }
@@ -929,6 +987,28 @@ impl App {
         unsafe {
             ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(arg.as_ptr()), None, SW_SHOWNORMAL);
         }
+    }
+
+    fn launch_room(&mut self, arg: Option<&str>) -> bool {
+        self.flush();
+        let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return false };
+        let room = dir.join("room.exe");
+        unsafe {
+            if room.exists() {
+                // Кімната (або вже відкрита її копія) має право вийти на передній план.
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let r = win::wide(&room.display().to_string());
+                let a = arg.map(win::wide);
+                let ap = a.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+                ShellExecuteW(None, w!("open"), PCWSTR(r.as_ptr()), ap, None, SW_SHOWNORMAL);
+                return true;
+            }
+            if arg.is_none() {
+                let args = win::wide(&format!("/k \"\"{}\" summary\"", dir.join("chas.exe").display()));
+                ShellExecuteW(None, w!("open"), w!("cmd.exe"), PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL);
+            }
+        }
+        false
     }
 
     pub fn on_theme_change(&mut self) {
@@ -1098,6 +1178,20 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_SHOW_WIDGET => {
             with_app(|a| a.on_second_launch());
             return LRESULT(0);
+        }
+        WM_COPYDATA => {
+            // Команди кімнати: dwData = IPC_MAGIC, дані — короткий рядок UTF-8.
+            let cds = lparam.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT;
+            if cds.is_null() {
+                return LRESULT(0);
+            }
+            let cds = &*cds;
+            if cds.dwData != IPC_MAGIC || cds.lpData.is_null() || cds.cbData == 0 || cds.cbData > 128 {
+                return LRESULT(0);
+            }
+            let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+            let ok = std::str::from_utf8(bytes).ok().and_then(|cmd| with_app(|a| a.on_ipc(cmd))).unwrap_or(false);
+            return LRESULT(ok as isize);
         }
         WM_SETTINGCHANGE => {
             // Світла/темна тема панелі завдань: «ImmersiveColorSet». Перечитати дешево — без розбору рядка.

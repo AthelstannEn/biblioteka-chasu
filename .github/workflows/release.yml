@@ -21,6 +21,19 @@ jobs:
       - name: Rust (версія з rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
 
+      - name: Node і pnpm (для інтерфейсу кімнати)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Інтерфейс кімнати (вбудовується в room.exe)
+        working-directory: room
+        run: |
+          corepack enable
+          corepack prepare pnpm@11.0.9 --activate
+          pnpm install --frozen-lockfile
+          pnpm run build
+
       - name: Тести
         run: cargo test --workspace --locked
 

@@ -57,12 +57,14 @@ Name: "firewall"; Description: "Заборонити програмі мереж
 [Files]
 Source: "..\target\release\collector.exe"; DestDir: "{app}"; Flags: ignoreversion signonce
 Source: "..\target\release\chas.exe"; DestDir: "{app}"; Flags: ignoreversion signonce
+Source: "..\target\release\room.exe"; DestDir: "{app}"; Flags: ignoreversion signonce
 Source: "..\tools\audit.ps1"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\SECURITY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\fonts\OFL.txt"; DestDir: "{app}\licenses"; DestName: "fonts-OFL.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\collector.exe"; Comment: "Відкрити меню «Бібліотеки часу»"
+Name: "{autoprograms}\{#AppName} — кімната"; Filename: "{app}\room.exe"; Comment: "Кімната з полицями: огляд дня, тиждень, графіки, налаштування"
 Name: "{autoprograms}\{#AppName} — перевірка безпеки"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoExit -ExecutionPolicy Bypass -File ""{app}\tools\audit.ps1"""; Comment: "Мережа, CPU, GPU, пам'ять, підпис"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\collector.exe"; Tasks: desktopicon; Comment: "Відкрити меню «Бібліотеки часу»"
 
@@ -75,6 +77,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=out action=block program=""{app}\collector.exe"" enable=yes"; Flags: runhidden; Tasks: firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=in action=block program=""{app}\collector.exe"" enable=yes"; Flags: runhidden; Tasks: firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=out action=block program=""{app}\chas.exe"" enable=yes"; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=out action=block program=""{app}\room.exe"" enable=yes"; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=in action=block program=""{app}\room.exe"" enable=yes"; Flags: runhidden; Tasks: firewall
 ; Після встановлення — запустити від імені звичайного користувача, навіть якщо інсталятор мав права адміністратора.
 Filename: "{app}\collector.exe"; Description: "Запустити «{#AppName}»"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
@@ -83,10 +87,12 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 
 [Code]
 // Зупинити збирач коректно (він запише останній пакет), щоб файли не були зайняті.
+// Кімнату просто закриваємо: вона нічого не пише в базу.
 procedure StopCollector();
 var
   Code, I: Integer;
 begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM room.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM collector.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   for I := 1 to 20 do
   begin
@@ -94,6 +100,25 @@ begin
     if Code <> 0 then Exit;
     Sleep(250);
   end;
+end;
+
+// Кімнаті потрібен Microsoft Edge WebView2 Runtime (у Windows 11 він є завжди).
+// Збирач, трей і віджет працюють і без нього.
+function HasWebView2(): Boolean;
+var
+  V: String;
+begin
+  Result :=
+    (RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', V) and (V <> '') and (V <> '0.0.0.0')) or
+    (RegQueryStringValue(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', V) and (V <> '') and (V <> '0.0.0.0'));
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and not HasWebView2() and not WizardSilent() then
+    MsgBox('Для кімнати потрібен Microsoft Edge WebView2 Runtime, а його на цьому комп''ютері не знайдено.' + #13#10#13#10 +
+           'Збирач, меню в треї й віджет працюватимуть і без нього. Щоб відкривалася кімната, встановіть WebView2 Runtime з сайту Microsoft або через «winget install Microsoft.EdgeWebView2Runtime».',
+           mbInformation, MB_OK);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
