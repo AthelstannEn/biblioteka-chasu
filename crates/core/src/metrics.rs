@@ -144,10 +144,8 @@ pub fn summarize_day(segments: &[Segment], inputs: &[MinuteInputs], rules: &Rule
     for a in &acts {
         *by_app.entry((a.app.as_str(), a.category.as_str())).or_default() += a.seg.dur();
     }
-    let mut apps: Vec<AppTotal> = by_app
-        .into_iter()
-        .map(|((app, cat), ms)| AppTotal { app: app.into(), category: cat.into(), ms })
-        .collect();
+    let mut apps: Vec<AppTotal> =
+        by_app.into_iter().map(|((app, cat), ms)| AppTotal { app: app.into(), category: cat.into(), ms }).collect();
     apps.sort_by(|a, b| b.ms.cmp(&a.ms).then(a.app.cmp(&b.app)));
 
     let mut by_win: HashMap<(&str, &str, Option<&str>, &str), i64> = HashMap::new();
@@ -312,7 +310,13 @@ pub fn compare_days(a: &DaySummary, b: &DaySummary) -> DayComparison {
     DayComparison {
         active_delta_ms: b.active_ms - a.active_ms,
         switches_delta: b.switches as i64 - a.switches as i64,
-        categories: ids.into_iter().map(|id| { let (x, y) = (get(a, &id), get(b, &id)); (id, x, y) }).collect(),
+        categories: ids
+            .into_iter()
+            .map(|id| {
+                let (x, y) = (get(a, &id), get(b, &id));
+                (id, x, y)
+            })
+            .collect(),
     }
 }
 

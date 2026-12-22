@@ -148,13 +148,7 @@ pub fn load_week(db: &Db, rules: &Rules, day: i64, tz_now: i32) -> Result<WeekVi
             }
         })
         .collect();
-    Ok(WeekView {
-        first: format_iso(monday),
-        last: format_iso(monday + 6),
-        tz_min: tz_now,
-        categories: cat_meta(rules),
-        days,
-    })
+    Ok(WeekView { first: format_iso(monday), last: format_iso(monday + 6), tz_min: tz_now, categories: cat_meta(rules), days })
 }
 
 /// Розмір бази разом із журналом WAL, байти.

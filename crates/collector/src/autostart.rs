@@ -64,11 +64,21 @@ fn set(enabled: bool) -> bool {
 /// Повертає опис зміни для журналу.
 pub fn sync(want: bool) -> Option<&'static str> {
     match (want, current()) {
-        (true, None) => Some(if set(true) { "автозапуск увімкнено" } else { "не вдалося увімкнути автозапуск" }),
-        (true, Some(cmd)) if !std::path::Path::new(exe_of(&cmd)).exists() => {
-            Some(if set(true) { "автозапуск вів на неіснуючий файл — виправлено" } else { "не вдалося виправити автозапуск" })
-        }
-        (false, Some(_)) => Some(if set(false) { "автозапуск вимкнено" } else { "не вдалося вимкнути автозапуск" }),
+        (true, None) => Some(if set(true) {
+            "автозапуск увімкнено"
+        } else {
+            "не вдалося увімкнути автозапуск"
+        }),
+        (true, Some(cmd)) if !std::path::Path::new(exe_of(&cmd)).exists() => Some(if set(true) {
+            "автозапуск вів на неіснуючий файл — виправлено"
+        } else {
+            "не вдалося виправити автозапуск"
+        }),
+        (false, Some(_)) => Some(if set(false) {
+            "автозапуск вимкнено"
+        } else {
+            "не вдалося вимкнути автозапуск"
+        }),
         _ => None,
     }
 }

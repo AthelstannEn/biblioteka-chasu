@@ -553,10 +553,7 @@ mod tests {
         s.fg("chrome.exe", "Confluence");
         s.work(5 * MIN);
         let out = s.finish();
-        assert_eq!(
-            summary(&out),
-            vec![(Kind::Active, Some("WINWORD.EXE"), 600), (Kind::Active, Some("chrome.exe"), 300)]
-        );
+        assert_eq!(summary(&out), vec![(Kind::Active, Some("WINWORD.EXE"), 600), (Kind::Active, Some("chrome.exe"), 300)]);
         assert_eq!(out[1].reason, Reason::Switch);
         assert_eq!(out[0].end_ms, out[1].start_ms);
     }
@@ -603,11 +600,7 @@ mod tests {
         let out = s.finish();
         assert_eq!(
             summary(&out),
-            vec![
-                (Kind::Active, Some("WINWORD.EXE"), 600),
-                (Kind::Idle, None, 310),
-                (Kind::Active, Some("WINWORD.EXE"), 50),
-            ]
+            vec![(Kind::Active, Some("WINWORD.EXE"), 600), (Kind::Idle, None, 310), (Kind::Active, Some("WINWORD.EXE"), 50),]
         );
         assert_eq!(out[0].end_ms, last);
         assert_eq!(out[2].reason, Reason::Resume);
@@ -767,7 +760,10 @@ mod tests {
         s.fg("WINWORD.EXE", "ТЗ.docx");
         s.work(MIN);
         s.last_input = s.now;
-        s.t.on_foreground(s.now, FgWindow { exe: "KeePass.exe".into(), title: Some("db".into()), excluded: true, meeting: false });
+        s.t.on_foreground(
+            s.now,
+            FgWindow { exe: "KeePass.exe".into(), title: Some("db".into()), excluded: true, meeting: false },
+        );
         assert_eq!(s.t.status(), Status::Excluded);
         s.work(5 * MIN);
         s.fg("WINWORD.EXE", "ТЗ.docx");

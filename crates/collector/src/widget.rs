@@ -13,7 +13,6 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Відступ від краю робочої області: як у макеті (right 16, над панеллю завдань ще 16).
@@ -85,6 +84,8 @@ pub struct Widget {
     pub hot: Hot,
     /// Сховано, бо на цьому моніторі повноекранна програма.
     pub covered: bool,
+    /// Скільки перевірок поспіль повноекранного вікна вже немає (повертаємо після двох).
+    pub clear_checks: u8,
     drag: Option<Drag>,
     last: Option<(View, u32, Form, Hot)>,
 }
@@ -131,10 +132,7 @@ pub fn snap(x: i32, y: i32, w: i32, h: i32, wa: (i32, i32, i32, i32), margin: i3
 pub fn anchored(pos: (i32, i32), old: (i32, i32), new: (i32, i32), wa: (i32, i32, i32, i32)) -> (i32, i32) {
     let right = pos.0 + old.0 / 2 > (wa.0 + wa.2) / 2;
     let bottom = pos.1 + old.1 / 2 > (wa.1 + wa.3) / 2;
-    (
-        if right { pos.0 + old.0 - new.0 } else { pos.0 },
-        if bottom { pos.1 + old.1 - new.1 } else { pos.1 },
-    )
+    (if right { pos.0 + old.0 - new.0 } else { pos.0 }, if bottom { pos.1 + old.1 - new.1 } else { pos.1 })
 }
 
 fn rect4(r: &RECT) -> (i32, i32, i32, i32) {
@@ -160,7 +158,7 @@ impl Widget {
                 hinst,
                 None,
             )?;
-            let wdg = Widget { hwnd, form, hot: Hot::None, covered: false, drag: None, last: None };
+            let wdg = Widget { hwnd, form, hot: Hot::None, covered: false, clear_checks: 0, drag: None, last: None };
             let (x, y) = wdg.valid_position(pos);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             Ok(wdg)
@@ -169,7 +167,11 @@ impl Widget {
 
     pub fn scale(&self) -> f32 {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+        if dpi == 0 {
+            1.0
+        } else {
+            dpi as f32 / 96.0
+        }
     }
 
     pub fn size_px(&self) -> (i32, i32) {
@@ -365,50 +367,37 @@ impl Widget {
     }
 }
 
-/// Повноекранна програма на моніторі віджета: гра, відео на весь екран, презентація.
-/// Вікно на передньому плані займає весь монітор (не лише робочу область) і не має рамки
-/// із заголовком, або Windows сама повідомляє про повноекранний режим.
-pub fn fullscreen_covers(widget: HWND) -> bool {
+/// Повноекранне вікно на моніторі віджета (гра, відео на весь екран, презентація), якщо є.
+///
+/// Вікно на передньому плані займає весь монітор, а не лише робочу область, і воно не
+/// розгорнуте кнопкою «□»: розгорнуте вікно з автоприховуваною панеллю завдань теж займає
+/// весь монітор, але віджет під ним має лишатися. Лише геометрія вікна: системні запити
+/// стану оболонки (SHQueryUserNotificationState) тягнуть у процес половину Провідника
+/// (+15 МБ) і відповідають по-різному залежно від того, чи видно сам віджет.
+pub fn fullscreen_window(widget: HWND) -> Option<HWND> {
     unsafe {
-        let quns = SHQueryUserNotificationState().ok();
-        if matches!(quns, Some(q) if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE) {
-            return true;
-        }
         let fg = GetForegroundWindow();
         if fg.0.is_null() || fg == widget || fg == GetShellWindow() || fg == GetDesktopWindow() {
-            return false;
+            return None;
+        }
+        if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() || IsZoomed(fg).as_bool() {
+            return None;
         }
         // Робочий стіл (Progman/WorkerW) теж займає весь монітор, але це не програма.
         let mut cls = [0u16; 32];
         let n = GetClassNameW(fg, &mut cls).max(0) as usize;
         let cls = String::from_utf16_lossy(&cls[..n.min(32)]);
         if cls == "Progman" || cls == "WorkerW" {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, Some(&mut pid));
-        if pid == std::process::id() {
-            return false;
+            return None;
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
         if mon.is_invalid() || mon != MonitorFromWindow(widget, MONITOR_DEFAULTTONEAREST) {
-            return false;
+            return None;
         }
-        let Some(mi) = monitor_info(mon) else { return false };
+        let m = monitor_info(mon)?.rcMonitor;
         let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
-            return false;
-        }
-        let m = mi.rcMonitor;
-        let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
-        if !covers {
-            return false;
-        }
-        // Розгорнуте звичайне вікно з автоприховуваною панеллю завдань теж займає весь монітор,
-        // але має заголовок. Повноекранні програми прибирають WS_CAPTION (браузери, плеєри, ігри).
-        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        let captioned = style & WS_CAPTION.0 == WS_CAPTION.0;
-        !captioned || quns == Some(QUNS_BUSY)
+        GetWindowRect(fg, &mut r).ok()?;
+        (r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom).then_some(fg)
     }
 }
 
@@ -538,7 +527,9 @@ pub fn preview(dir: &std::path::Path) -> Result<()> {
     }
     crate::menu::preview(&mut fonts, dir)?;
     let _ = crate::tray::preview_sheet(&dir.join("tray-icons.bmp"));
-    for (theme, bg, tname) in [(Theme::Evening, 0x14232B, "evening"), (Theme::Shelf, 0x6B4A2E, "shelf"), (Theme::Day, 0xEFE6D2, "day")] {
+    for (theme, bg, tname) in
+        [(Theme::Evening, 0x14232B, "evening"), (Theme::Shelf, 0x6B4A2E, "shelf"), (Theme::Day, 0xEFE6D2, "day")]
+    {
         for scale in [1.0f32, 1.25, 1.5] {
             let Some(mut c) = Canvas::new((160.0 * scale) as u32, (64.0 * scale) as u32, scale) else { continue };
             c.round_rect(0.0, 0.0, 160.0, 64.0, 0.0, bg);

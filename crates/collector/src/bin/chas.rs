@@ -99,10 +99,7 @@ fn print_summary(s: &DaySummary, rules: &Rules, tz: i32, store_titles: bool) {
         }
     }
     println!();
-    println!(
-        "  Перемикання вікон: {} ({:.0} за годину)",
-        s.switches, s.switches_per_hour
-    );
+    println!("  Перемикання вікон: {} ({:.0} за годину)", s.switches, s.switches_per_hour);
     match &s.longest_focus {
         Some(f) => {
             let cat = rules.category(&f.category).map_or(f.category.as_str(), |c| c.name.as_str());
@@ -118,20 +115,12 @@ fn print_summary(s: &DaySummary, rules: &Rules, tz: i32, store_titles: bool) {
         None => println!("  Сесій фокусу (≥15 хв) немає"),
     }
     let longest_pause = s.pauses.iter().map(|p| p.end_ms - p.start_ms).max().unwrap_or(0);
-    println!(
-        "  Паузи: {}, разом {}, найдовша {}",
-        s.pauses.len(),
-        fmt_hmm(s.pause_ms),
-        fmt_duration(longest_pause)
-    );
+    println!("  Паузи: {}, разом {}, найдовша {}", s.pauses.len(), fmt_hmm(s.pause_ms), fmt_duration(longest_pause));
     if s.paused_ms > 0 {
         println!("  Запис на паузі: {}", fmt_hmm(s.paused_ms));
     }
     let i = &s.inputs;
-    println!(
-        "  Миша: кліки {}, прокрутка {}, перетягування {}, переміщення вікон {}",
-        i.clicks, i.scrolls, i.drags, i.moves
-    );
+    println!("  Миша: кліки {}, прокрутка {}, перетягування {}, переміщення вікон {}", i.clicks, i.scrolls, i.drags, i.moves);
     println!("  Клавіатура: {} натискань", i.keys);
     if !s.unrecognized.is_empty() {
         println!();

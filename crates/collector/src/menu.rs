@@ -310,10 +310,7 @@ impl Menu {
     /// Дія під курсором (координати клієнта в px).
     pub fn hit(&self, x: i32, y: i32, paused: bool) -> Option<Act> {
         let (x, y) = (x as f32 / self.scale - PAD_X, y as f32 / self.scale - PAD_T);
-        items(paused)
-            .into_iter()
-            .find(|(_, b)| x >= b.0 && x <= b.2 && y >= b.1 && y <= b.3)
-            .map(|(a, _)| a)
+        items(paused).into_iter().find(|(_, b)| x >= b.0 && x <= b.2 && y >= b.1 && y <= b.3).map(|(a, _)| a)
     }
 
     /// Точка (px клієнта) на самій панелі, а не на тіні довкола.
@@ -357,7 +354,9 @@ pub fn preview(fonts: &mut Fonts, dir: &std::path::Path) -> Result<()> {
         ..live.clone()
     };
     for s in [1.0f32, 1.5] {
-        for (name, v, hover) in [("live", &live, None), ("paused", &paused, Some(Act::Resume)), ("hover", &live, Some(Act::Pause60))] {
+        for (name, v, hover) in
+            [("live", &live, None), ("paused", &paused, Some(Act::Resume)), ("hover", &live, Some(Act::Pause60))]
+        {
             if let Some(c) = draw(fonts, v, hover, s)? {
                 let _ = paint::save_bmp(&c, &dir.join(format!("menu-{name}-{}.bmp", (s * 100.0) as i32)));
             }

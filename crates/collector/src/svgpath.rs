@@ -207,10 +207,7 @@ mod tests {
 
     #[test]
     fn parses_design_paths() {
-        assert_eq!(
-            parse("M5 3l12 7-12 7z"),
-            vec![Cmd::Move(5.0, 3.0), Cmd::Line(17.0, 10.0), Cmd::Line(5.0, 17.0), Cmd::Close]
-        );
+        assert_eq!(parse("M5 3l12 7-12 7z"), vec![Cmd::Move(5.0, 3.0), Cmd::Line(17.0, 10.0), Cmd::Line(5.0, 17.0), Cmd::Close]);
         assert_eq!(
             parse("M-6 -50v6M9 -50v6"),
             vec![Cmd::Move(-6.0, -50.0), Cmd::Line(-6.0, -44.0), Cmd::Move(9.0, -50.0), Cmd::Line(9.0, -44.0)]
@@ -231,11 +228,22 @@ mod tests {
     fn arcs_become_quarter_cubics() {
         // Голова кота з макета: дві чверті кола r=7.
         let p = parse("M3 4l6 4h6l6-4v10a7 7 0 0 1-7 7h-4a7 7 0 0 1-7-7z");
-        let cubics: Vec<_> = p.iter().filter_map(|c| if let Cmd::Cubic(a, b, c, d, e, f) = c { Some([*a, *b, *c, *d, *e, *f]) } else { None }).collect();
+        let cubics: Vec<_> = p
+            .iter()
+            .filter_map(|c| if let Cmd::Cubic(a, b, c, d, e, f) = c { Some([*a, *b, *c, *d, *e, *f]) } else { None })
+            .collect();
         assert_eq!(cubics.len(), 2);
         // Як у вручну записаній кривій іконки трею: C21 17.866 17.866 21 14 21.
         let c = cubics[0];
-        assert!(near(c[0], 21.0) && near(c[1], 17.866) && near(c[2], 17.866) && near(c[3], 21.0) && near(c[4], 14.0) && near(c[5], 21.0), "{c:?}");
+        assert!(
+            near(c[0], 21.0)
+                && near(c[1], 17.866)
+                && near(c[2], 17.866)
+                && near(c[3], 21.0)
+                && near(c[4], 14.0)
+                && near(c[5], 21.0),
+            "{c:?}"
+        );
         // Повне коло двома півдугами (глобус) — 4 криві, кінець точно в початку.
         let g = parse("M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18");
         assert_eq!(g.iter().filter(|c| matches!(c, Cmd::Cubic(..))).count(), 4);

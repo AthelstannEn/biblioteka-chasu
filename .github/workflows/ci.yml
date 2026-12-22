@@ -1,0 +1,50 @@
+# Перевірки на кожен пуш і pull request: форматування, clippy, тести, залежності, типи інтерфейсу.
+# Дії закріплено за комітами (не за тегами), щоб зміна чужого тегу не потрапила в збірку.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Rust (версія з rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Інтерфейс кімнати (типи й збірка; вбудовується в room.exe)
+        working-directory: room
+        run: |
+          npm install -g pnpm@11.0.9
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Форматування
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Тести
+        run: cargo test --workspace --locked
+
+      - name: Залежності (ліцензії, RustSec, джерела)
+        run: |
+          cargo install --locked cargo-deny --version 0.22.3
+          cargo deny check

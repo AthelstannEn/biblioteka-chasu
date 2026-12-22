@@ -4,9 +4,9 @@
 mod app;
 mod autostart;
 mod limits;
+mod log;
 mod menu;
 mod paint;
-mod log;
 mod paths;
 mod procinfo;
 mod rawinput;

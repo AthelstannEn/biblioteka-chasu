@@ -19,12 +19,7 @@ pub fn write(msg: &str) {
     let now = crate::win::now_ms();
     let tz = crate::win::tz_offset_min();
     let day = chas_core::time::local_day(now, tz);
-    let line = format!(
-        "{} {} {}\n",
-        chas_core::time::format_iso(day),
-        chas_core::time::fmt_clock(now, tz),
-        msg
-    );
+    let line = format!("{} {} {}\n", chas_core::time::format_iso(day), chas_core::time::fmt_clock(now, tz), msg);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }

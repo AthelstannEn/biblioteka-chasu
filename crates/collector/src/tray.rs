@@ -153,9 +153,7 @@ fn load_ico(ico: &[u8], size: i32) -> Option<HICON> {
         }
     }
     let (_, off, len) = best?;
-    unsafe {
-        CreateIconFromResourceEx(&ico[off..off + len], true, 0x0003_0000, size, size, LR_DEFAULTCOLOR).ok()
-    }
+    unsafe { CreateIconFromResourceEx(&ico[off..off + len], true, 0x0003_0000, size, size, LR_DEFAULTCOLOR).ok() }
 }
 
 /// Записати .ico з кількома розмірами: 32 bpp DIB з неперемноженою альфою.
@@ -261,7 +259,14 @@ pub fn preview_sheet(path: &std::path::Path) -> std::io::Result<()> {
                 let y = (r as u32 * cell) as f32 + (cell as f32 - size as f32) / 2.0;
                 let mut g = Canvas::new(size, size, 1.0).ok_or(std::io::ErrorKind::Other)?;
                 draw_glyph(&mut g, size as f32, state, light);
-                c.pm.draw_pixmap(x as i32, y as i32, g.pm.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
+                c.pm.draw_pixmap(
+                    x as i32,
+                    y as i32,
+                    g.pm.as_ref(),
+                    &tiny_skia::PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
             }
         }
     }

@@ -1,5 +1,6 @@
-# Реліз: збірка, тести, перевірка залежностей і безпеки, інсталятор, контрольні суми.
-# Запускається лише на тег v* або вручну — не на кожен пуш.
+# Реліз: перевірки, збірка, інсталятор, контрольні суми, атестація походження, маніфести winget.
+# Запускається лише на тег v* (або вручну, без публікації) — не на кожен пуш.
+# Дії закріплено за комітами (не за тегами), щоб зміна чужого тегу не потрапила в збірку.
 name: release
 
 on:
@@ -8,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write      # створити реліз
+  contents: write      # створити реліз (чернетку)
   id-token: write      # атестація походження
   attestations: write
 
@@ -16,34 +17,44 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Тег збігається з версією в Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Тег ${{ github.ref_name }}, а в Cargo.toml версія $v" }
 
       - name: Rust (версія з rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Node і pnpm (для інтерфейсу кімнати)
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
-      - name: Інтерфейс кімнати (вбудовується в room.exe)
-        working-directory: room
+      - name: pnpm (та сама версія, що в room/package.json)
+        run: npm install -g pnpm@11.0.9
+
+      - name: Перевірки
         run: |
-          corepack enable
-          corepack prepare pnpm@11.0.9 --activate
+          cd room
           pnpm install --frozen-lockfile
           pnpm run build
-
-      - name: Тести
-        run: cargo test --workspace --locked
+          cd ..
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
 
       - name: Залежності (ліцензії, RustSec, джерела)
         run: |
-          cargo install --locked cargo-deny
+          cargo install --locked cargo-deny --version 0.22.3
           cargo deny check
 
       - name: Inno Setup
-        run: choco install innosetup --no-progress -y
+        run: choco install innosetup --version 6.7.1 --no-progress -y
 
       - name: Інсталятор і SHA256SUMS
         run: powershell -ExecutionPolicy Bypass -File tools/build-installer.ps1 -Iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -51,18 +62,34 @@ jobs:
       - name: Перевірка безпеки (імпорти exe, підпис, суми)
         run: powershell -ExecutionPolicy Bypass -File tools/audit.ps1 -Dir target/release
 
-      # Атестації для приватних репозиторіїв доступні лише в GitHub Enterprise Cloud.
+      - name: Маніфести winget
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          ./tools/winget-manifest.ps1 -Version $v -Installer "dist/BibliotekaChasu-Setup-$v.exe" -Out dist/winget
+          Compress-Archive -Path dist/winget/* -DestinationPath "dist/winget-manifests-$v.zip"
+
       - name: Атестація походження
-        if: github.event.repository.visibility == 'public'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             dist/*.exe
             target/release/collector.exe
             target/release/chas.exe
+            target/release/room.exe
 
-      - name: Реліз
+      - name: Файли збірки (для ручного запуску)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+            dist/winget-manifests-*.zip
+
+      # Реліз створюється чернеткою: його публікує людина після перевірки.
+      - name: Реліз (чернетка)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/*.exe dist/SHA256SUMS.txt --draft --title "${{ github.ref_name }}" --notes "Перевірка: SECURITY.md. Контрольні суми: SHA256SUMS.txt."
+        run: gh release create "${{ github.ref_name }}" dist/*.exe dist/SHA256SUMS.txt dist/winget-manifests-*.zip --draft --title "${{ github.ref_name }}" --notes "Інсталятор для Windows 10/11 (x64). Перевірка: SECURITY.md і ярлик «перевірка безпеки». Контрольні суми: SHA256SUMS.txt. Походження: gh attestation verify <файл> --repo ${{ github.repository }}."

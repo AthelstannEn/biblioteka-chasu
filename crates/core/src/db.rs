@@ -83,10 +83,7 @@ impl Db {
              PRAGMA busy_timeout=5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?1)",
-            params![SCHEMA_VERSION.to_string()],
-        )?;
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?1)", params![SCHEMA_VERSION.to_string()])?;
         Ok(Db { conn, apps: HashMap::new() })
     }
 
@@ -111,12 +108,7 @@ impl Db {
     }
 
     /// Один пакет в одній транзакції. Повертає id рядка відкритого відрізка.
-    pub fn write_batch(
-        &mut self,
-        closed: &[Segment],
-        open: Option<&Segment>,
-        inputs: &[MinuteInputs],
-    ) -> DbResult<Option<i64>> {
+    pub fn write_batch(&mut self, closed: &[Segment], open: Option<&Segment>, inputs: &[MinuteInputs]) -> DbResult<Option<i64>> {
         let tx = self.conn.unchecked_transaction()?;
         for s in closed {
             upsert_segment(&tx, &mut self.apps, s, false)?;
@@ -182,13 +174,7 @@ impl Db {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
-                InputCounts {
-                    clicks: r.get(2)?,
-                    scrolls: r.get(3)?,
-                    drags: r.get(4)?,
-                    keys: r.get(5)?,
-                    moves: r.get(6)?,
-                },
+                InputCounts { clicks: r.get(2)?, scrolls: r.get(3)?, drags: r.get(4)?, keys: r.get(5)?, moves: r.get(6)? },
             ))
         })?;
         rows.collect()
@@ -207,15 +193,10 @@ impl Db {
     /// Видалити записи за період [from, to). Відрізки на межі обрізаються.
     pub fn delete_range(&mut self, from_ms: i64, to_ms: i64) -> DbResult<usize> {
         let tx = self.conn.unchecked_transaction()?;
-        let mut n = tx.execute(
-            "DELETE FROM segments WHERE start_ms >= ?1 AND end_ms <= ?2",
-            params![from_ms, to_ms],
-        )?;
+        let mut n = tx.execute("DELETE FROM segments WHERE start_ms >= ?1 AND end_ms <= ?2", params![from_ms, to_ms])?;
         // Відрізок, що охоплює весь період, розрізаємо на два.
         let spanning: Vec<(i64, i64)> = {
-            let mut st = tx.prepare(
-                "SELECT id, end_ms FROM segments WHERE start_ms < ?1 AND end_ms > ?2",
-            )?;
+            let mut st = tx.prepare("SELECT id, end_ms FROM segments WHERE start_ms < ?1 AND end_ms > ?2")?;
             let rows = st.query_map(params![from_ms, to_ms], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<DbResult<_>>()?
         };
@@ -274,9 +255,7 @@ fn app_id(conn: &Connection, cache: &mut HashMap<String, i64>, exe: &str) -> DbR
         return Ok(*id);
     }
     conn.prepare_cached("INSERT OR IGNORE INTO apps(exe) VALUES(?1)")?.execute(params![key])?;
-    let id: i64 = conn
-        .prepare_cached("SELECT id FROM apps WHERE exe = ?1")?
-        .query_row(params![key], |r| r.get(0))?;
+    let id: i64 = conn.prepare_cached("SELECT id FROM apps WHERE exe = ?1")?.query_row(params![key], |r| r.get(0))?;
     if cache.len() > 512 {
         cache.clear();
     }
@@ -286,16 +265,10 @@ fn app_id(conn: &Connection, cache: &mut HashMap<String, i64>, exe: &str) -> DbR
 
 fn title_id(conn: &Connection, title: &str) -> DbResult<i64> {
     conn.prepare_cached("INSERT OR IGNORE INTO titles(text) VALUES(?1)")?.execute(params![title])?;
-    conn.prepare_cached("SELECT id FROM titles WHERE text = ?1")?
-        .query_row(params![title], |r| r.get(0))
+    conn.prepare_cached("SELECT id FROM titles WHERE text = ?1")?.query_row(params![title], |r| r.get(0))
 }
 
-fn upsert_segment(
-    conn: &Connection,
-    apps: &mut HashMap<String, i64>,
-    s: &Segment,
-    open: bool,
-) -> DbResult<i64> {
+fn upsert_segment(conn: &Connection, apps: &mut HashMap<String, i64>, s: &Segment, open: bool) -> DbResult<i64> {
     let a = match &s.exe {
         Some(e) => Some(app_id(conn, apps, e)?),
         None => None,
@@ -392,13 +365,11 @@ mod tests {
         )
         .unwrap();
         db.delete_range(150, 400).unwrap();
-        let left: Vec<(i64, i64)> =
-            db.segments_overlapping(0, 2000).unwrap().iter().map(|s| (s.start_ms, s.end_ms)).collect();
+        let left: Vec<(i64, i64)> = db.segments_overlapping(0, 2000).unwrap().iter().map(|s| (s.start_ms, s.end_ms)).collect();
         assert_eq!(left, vec![(0, 100), (100, 150), (400, 1000)]);
         // Відрізок, що охоплює весь період, ділиться на два.
         db.delete_range(500, 600).unwrap();
-        let left: Vec<(i64, i64)> =
-            db.segments_overlapping(0, 2000).unwrap().iter().map(|s| (s.start_ms, s.end_ms)).collect();
+        let left: Vec<(i64, i64)> = db.segments_overlapping(0, 2000).unwrap().iter().map(|s| (s.start_ms, s.end_ms)).collect();
         assert_eq!(left, vec![(0, 100), (100, 150), (400, 500), (600, 1000)]);
     }
 

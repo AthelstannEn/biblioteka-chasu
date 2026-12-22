@@ -1,7 +1,7 @@
 {
   "name": "biblioteka-chasu-room",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "Інтерфейс кімнати «Бібліотеки часу» (вбудовується в room.exe).",
   "scripts": {
@@ -14,5 +14,6 @@
   "devDependencies": {
     "typescript": "5.9.3",
     "vite": "7.3.8"
-  }
+  },
+  "packageManager": "pnpm@11.0.9"
 }

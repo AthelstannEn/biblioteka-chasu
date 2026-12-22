@@ -342,12 +342,7 @@ impl Fonts {
             }
             let mut m = DWRITE_FONT_METRICS::default();
             faces[0].GetMetrics(&mut m);
-            let face = Face {
-                faces,
-                upem: m.designUnitsPerEm as f32,
-                ascent: m.ascent as f32,
-                descent: m.descent as f32,
-            };
+            let face = Face { faces, upem: m.designUnitsPerEm as f32, ascent: m.ascent as f32, descent: m.descent as f32 };
             self.cache.push(((family, weight), face));
             Ok(&self.cache.last().unwrap().1)
         }

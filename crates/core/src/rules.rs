@@ -113,10 +113,7 @@ impl Rules {
     }
 
     fn process_matches(&self, pat: &str, exe: &str) -> bool {
-        pat == "*"
-            || pat.is_empty()
-            || (pat.eq_ignore_ascii_case(BROWSER_TOKEN) && self.is_browser(exe))
-            || glob_match(pat, exe)
+        pat == "*" || pat.is_empty() || (pat.eq_ignore_ascii_case(BROWSER_TOKEN) && self.is_browser(exe)) || glob_match(pat, exe)
     }
 
     fn title_matches(pat: &str, title: Option<&str>) -> bool {
@@ -153,8 +150,7 @@ impl Rules {
         if self.meetings.processes.iter().any(|p| glob_match(p, exe)) {
             return true;
         }
-        self.is_browser(exe)
-            && title.is_some_and(|t| self.meetings.browser_titles.iter().any(|p| glob_match(p, t)))
+        self.is_browser(exe) && title.is_some_and(|t| self.meetings.browser_titles.iter().any(|p| glob_match(p, t)))
     }
 
     pub fn category(&self, id: &str) -> Option<&Category> {

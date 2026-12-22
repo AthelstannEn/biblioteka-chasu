@@ -93,7 +93,16 @@ mod tests {
     use crate::time::{days_from_civil, MIN};
 
     fn seg(start: i64, end: i64, kind: Kind, exe: Option<&str>, title: Option<&str>) -> Segment {
-        Segment { id: None, start_ms: start, end_ms: end, tz_min: 120, kind, reason: Reason::Switch, exe: exe.map(Into::into), title: title.map(Into::into) }
+        Segment {
+            id: None,
+            start_ms: start,
+            end_ms: end,
+            tz_min: 120,
+            kind,
+            reason: Reason::Switch,
+            exe: exe.map(Into::into),
+            title: title.map(Into::into),
+        }
     }
 
     #[test]

@@ -22,17 +22,16 @@ use chas_core::tracker::{FgWindow, Status, Tracker, TrackerConfig};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::SystemTime;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use std::time::SystemTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const MAIN_CLASS: PCWSTR = w!("BibliotekaChasuMain");
@@ -128,11 +127,7 @@ pub struct App {
 }
 
 fn tracker_config(s: &Settings) -> TrackerConfig {
-    TrackerConfig {
-        idle_ms: s.idle_threshold_sec as i64 * 1000,
-        store_titles: s.store_titles,
-        ..TrackerConfig::default()
-    }
+    TrackerConfig { idle_ms: s.idle_threshold_sec as i64 * 1000, store_titles: s.store_titles, ..TrackerConfig::default() }
 }
 
 pub fn run(paths: Paths) -> Result<(), String> {
@@ -399,13 +394,8 @@ impl App {
                 cursor_over(&own_windows)
             }
         };
-        let raw = self.input.handle(
-            lparam,
-            self.settings.count_mouse && counting,
-            self.settings.count_keys && counting,
-            idle,
-            &is_own,
-        );
+        let raw =
+            self.input.handle(lparam, self.settings.count_mouse && counting, self.settings.count_keys && counting, idle, &is_own);
         let now = win::now_ms();
         if raw.own {
             self.own_input_ms = now;
@@ -523,8 +513,7 @@ impl App {
     fn flush_with(&mut self, with_open: bool) {
         let now = win::now_ms();
         let batch = self.tracker.take_flush(now);
-        let inputs: Vec<MinuteInputs> =
-            std::mem::take(&mut self.minutes).into_iter().map(|(m, (tz, c))| (m, tz, c)).collect();
+        let inputs: Vec<MinuteInputs> = std::mem::take(&mut self.minutes).into_iter().map(|(m, (tz, c))| (m, tz, c)).collect();
         let open = if with_open { batch.open } else { None };
         match self.db.write_batch(&batch.closed, open.as_ref(), &inputs) {
             Ok(id) => {
@@ -781,20 +770,42 @@ impl App {
     }
 
     /// Сховати віджет під повноекранною програмою й повернути, коли вона закриється.
-    /// Вибір у меню це не змінює.
+    /// Вибір у меню це не змінює. Повертається після двох перевірок поспіль без
+    /// повноекранного вікна, щоб коротка зміна (спливне вікно, меню) не блимала віджетом.
     pub fn check_fullscreen(&mut self) {
         if !self.settings.widget.visible {
             return;
         }
-        let Some(w) = self.widget.as_mut() else { return };
+        let Some(w) = self.widget.as_ref() else { return };
         if w.dragging() {
             return;
         }
-        let covered = widget::fullscreen_covers(w.hwnd);
-        if covered != w.covered {
-            w.covered = covered;
-            logf!("віджет: {}", if covered { "сховано під повноекранною програмою" } else { "повернуто" });
-            self.apply_widget_visibility();
+        // Наше меню на передньому плані — нічого не міняємо.
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() && self.own_windows().contains(&fg) {
+            return;
+        }
+        let found = widget::fullscreen_window(w.hwnd);
+        let app = found.and_then(|h| procinfo::window_info(h, &mut self.procs, win::now_ms())).map(|i| i.exe);
+        let Some(w) = self.widget.as_mut() else { return };
+        match (found.is_some(), w.covered) {
+            (true, false) => {
+                w.covered = true;
+                w.clear_checks = 0;
+                logf!("віджет: сховано під повноекранною програмою ({})", app.as_deref().unwrap_or("?"));
+                self.apply_widget_visibility();
+            }
+            (true, true) => w.clear_checks = 0,
+            (false, true) => {
+                w.clear_checks += 1;
+                if w.clear_checks >= 2 {
+                    w.covered = false;
+                    w.clear_checks = 0;
+                    logf!("віджет: повернуто");
+                    self.apply_widget_visibility();
+                }
+            }
+            (false, false) => {}
         }
     }
 
@@ -1092,30 +1103,32 @@ impl App {
         if !self.paths.settings.exists() {
             self.save_settings();
         }
-        let arg = win::wide(&format!("\"{}\"", self.paths.settings.display()));
-        unsafe {
-            ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(arg.as_ptr()), None, SW_SHOWNORMAL);
-        }
+        let mut cmd = std::process::Command::new("notepad.exe");
+        cmd.arg(&self.paths.settings);
+        spawn(cmd, "Блокнот");
     }
 
     fn launch_room(&mut self, arg: Option<&str>) -> bool {
         self.flush();
         let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return false };
         let room = dir.join("room.exe");
-        unsafe {
-            if room.exists() {
-                // Кімната (або вже відкрита її копія) має право вийти на передній план.
+        if room.exists() {
+            // Кімната (або вже відкрита її копія) має право вийти на передній план.
+            unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let r = win::wide(&room.display().to_string());
-                let a = arg.map(win::wide);
-                let ap = a.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
-                ShellExecuteW(None, w!("open"), PCWSTR(r.as_ptr()), ap, None, SW_SHOWNORMAL);
-                return true;
             }
-            if arg.is_none() {
-                let args = win::wide(&format!("/k \"\"{}\" summary\"", dir.join("chas.exe").display()));
-                ShellExecuteW(None, w!("open"), w!("cmd.exe"), PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL);
+            let mut cmd = std::process::Command::new(&room);
+            if let Some(a) = arg {
+                cmd.arg(a);
             }
+            spawn(cmd, "кімната");
+            return true;
+        }
+        if arg.is_none() {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.raw_arg(format!("/k \"\"{}\" summary\"", dir.join("chas.exe").display()));
+            spawn(cmd, "консоль");
         }
         false
     }
@@ -1158,12 +1171,8 @@ impl App {
             SetTimer(self.hwnd, TIMER_FLUSH, settings.flush_interval_sec * 1000, None);
         }
         // Пауза й позиція віджета лишаються такими, як зараз у збирачі.
-        let keep = (
-            self.settings.paused,
-            self.settings.paused_since_ms,
-            self.settings.paused_until_ms,
-            self.settings.widget.clone(),
-        );
+        let keep =
+            (self.settings.paused, self.settings.paused_since_ms, self.settings.paused_until_ms, self.settings.widget.clone());
         self.settings = settings;
         (self.settings.paused, self.settings.paused_since_ms, self.settings.paused_until_ms, self.settings.widget) = keep;
         self.sync_autostart();
@@ -1410,6 +1419,20 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Запустити програму з меню (кімнату, консоль, Блокнот) напряму через CreateProcess:
+/// ShellExecute підтягнув би в збирач shell32 з Провідником (+15 МБ, що лишаються назавжди).
+/// Звичайний пріоритет явно: інакше дочірній процес успадкував би найнижчий пріоритет збирача.
+/// Під межі Job Object він не потрапляє (JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, limits.rs).
+fn spawn(mut cmd: std::process::Command, what: &str) {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, NORMAL_PRIORITY_CLASS};
+    let console = cmd.get_program().eq_ignore_ascii_case("cmd.exe");
+    let flags = NORMAL_PRIORITY_CLASS.0 | if console { CREATE_NEW_CONSOLE.0 } else { 0 };
+    if let Err(e) = cmd.creation_flags(flags).spawn() {
+        logf!("{what}: не вдалося запустити: {e}");
+    }
 }
 
 fn mtime(p: &std::path::Path) -> Option<SystemTime> {
