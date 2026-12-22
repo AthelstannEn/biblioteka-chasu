@@ -43,6 +43,7 @@ jobs:
           cd room
           pnpm install --frozen-lockfile
           pnpm run build
+          pnpm test
           cd ..
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings

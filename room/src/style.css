@@ -67,7 +67,10 @@ button, a { -webkit-tap-highlight-color: transparent; }
 @keyframes bt-flame { 0%,100% { transform: scale(1,1); } 50% { transform: scale(.86,1.14); } }
 @keyframes bt-breath { 0%,100% { transform: scale(1,1); } 50% { transform: scale(1.02,1.05); } }
 @keyframes bt-bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
-@media (prefers-reduced-motion: reduce) { .bt-live * { animation: none !important; } }
+/* Нова книга на полиці: 240 мс, один раз. Без анімацій (налаштування) клас не ставиться. */
+.bt-book { animation: bt-book 240ms ease-out both; }
+@keyframes bt-book { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .bt-live *, .bt-book { animation: none !important; } }
 .bt-hit { position: absolute; display: block; background: transparent; border: 0; padding: 0; border-radius: 8px; cursor: pointer; }
 .bt-hit.static { cursor: help; }
 .tag { position: absolute; transform: translateX(-50%); padding: 3px 10px; border-radius: 6px; background: var(--tag); color: #2A1F18; font-weight: 800; font-size: 13px; white-space: nowrap; box-shadow: 0 2px 0 rgba(0,0,0,.25); pointer-events: none; }

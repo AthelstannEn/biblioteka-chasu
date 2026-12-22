@@ -5,6 +5,7 @@ import type { CatMeta, DayView, Status } from './api';
 import { clockLocal, hm, long, MIN, mins, plural } from './fmt';
 import { color, esc, html, raw, Raw } from './h';
 import { iconPath } from './icons';
+import { bookUnit, newBooks, PER, ROWS, shelfBooks, type BookState } from './shelf';
 
 export type Mood = 'evening' | 'day';
 
@@ -14,6 +15,8 @@ export interface Hit {
   y: number;
   w: number;
   hh: number;
+  /** Контур у межах прямокутника (CSS clip-path), якщо предмет не прямокутний. */
+  clip?: string;
   /** Категорія, яку відкриває клік (книга). */
   open?: string;
   title: string;
@@ -30,6 +33,8 @@ export interface RoomOut {
   card: Raw;
   paused: boolean;
   live: boolean;
+  /** Що стоїть на полицях: передати в наступний renderRoom, щоб анімувати лише нові книги. */
+  books: BookState;
 }
 
 const U = 46, OX = 780, OY = 312;
@@ -52,6 +57,25 @@ class Polys {
   get s(): string {
     return this.out.join('');
   }
+}
+
+/** Прямокутник і контур (опукла оболонка) точок на екрані — для кнопки наведення. */
+function outline(points: Pt[]): { x: number; y: number; w: number; hh: number; clip: string } {
+  const ps = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o: Pt, a: Pt, b: Pt) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const half = (list: Pt[]) => {
+    const h: Pt[] = [];
+    for (const p of list) {
+      while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop();
+      h.push(p);
+    }
+    h.pop();
+    return h;
+  };
+  const hull = [...half(ps), ...half([...ps].reverse())];
+  const x = Math.min(...ps.map((p) => p[0])), y = Math.min(...ps.map((p) => p[1]));
+  const w = Math.max(...ps.map((p) => p[0])) - x, hh = Math.max(...ps.map((p) => p[1])) - y;
+  return { x, y, w, hh, clip: hull.map((p) => `${(p[0] - x).toFixed(1)}px ${(p[1] - y).toFixed(1)}px`).join(',') };
 }
 
 export function palette(mood: Mood) {
@@ -78,10 +102,10 @@ export function splitName(name: string): [string, string] {
   return best;
 }
 
-/** Місця шаф: 4 на лівій стіні, 4 на правій. Стандартні категорії стоять як у макеті. */
+/** Місця шаф: 4 на лівій стіні, 4 на правій, ширина 1,6 і проміжок 0,12 клітинки (макет). */
 const SLOTS: { w: 'L' | 'R'; t: number }[] = [
-  { w: 'L', t: 0.85 }, { w: 'L', t: 2.55 }, { w: 'L', t: 6.35 }, { w: 'L', t: 8.05 },
-  { w: 'R', t: 0.82 }, { w: 'R', t: 2.48 }, { w: 'R', t: 6.6 }, { w: 'R', t: 8.26 },
+  { w: 'L', t: 0.85 }, { w: 'L', t: 2.57 }, { w: 'L', t: 6.5 }, { w: 'L', t: 8.22 },
+  { w: 'R', t: 0.82 }, { w: 'R', t: 2.54 }, { w: 'R', t: 6.6 }, { w: 'R', t: 8.32 },
 ];
 const PREFERRED: Record<string, number> = { data: 0, docs: 1, proto: 2, learning: 3, meetings: 4, comms: 5, browser: 6, other: 7 };
 
@@ -99,20 +123,6 @@ export function assignSlots(cats: CatMeta[]): (CatMeta & { slot: number })[] {
     used.add(free);
     out.push({ ...c, slot: free });
   }
-  return out;
-}
-
-/** Томи: понад 70 хв програма займає ще один том (специфікація). */
-export function volumes(apps: [string, number][]): { app: string; m: number; idx: number }[] {
-  const out: { app: string; m: number; idx: number }[] = [];
-  apps.forEach(([app, m], idx) => {
-    let r = m;
-    while (r > 0.5) {
-      const v = Math.min(70, r);
-      out.push({ app, m: v, idx });
-      r -= v;
-    }
-  });
   return out;
 }
 
@@ -134,7 +144,7 @@ export function dayArcs(v: DayView, end: number): Arc[] {
   return arcs.filter((x) => x.b - x.a >= MIN);
 }
 
-export function renderRoom(v: DayView, st: Status, mood: Mood, motion: boolean, endDismissed: boolean): RoomOut {
+export function renderRoom(v: DayView, st: Status, mood: Mood, motion: boolean, endDismissed: boolean, prev: BookState | null = null): RoomOut {
   const { c, m, night } = palette(mood);
   const S = v.summary;
   const hasData = S.active_ms > 0;
@@ -173,75 +183,87 @@ export function renderRoom(v: DayView, st: Status, mood: Mood, motion: boolean, 
   A.box(0, 4.4, 1.15, 0.3, 6.2, 1.3, m.frame, shade(m.frame, 0.85), shade(m.frame, 0.7));
   if (!night) A.q([P(1.4, 4.5, 0), P(4.6, 4.9, 0), P(4.6, 6.7, 0), P(1.4, 6.1, 0)], '#FFF4C8', 0.5);
 
-  // шафи й книги
-  const DD = 0.8;
-  const shelves = assignSlots(v.categories);
+  // шафи й книги: 1 книга = 5 хв (понад 3 год у будь-якій шафі — 10 хв), 6 книг на полиці, 5 полиць,
+  // третя година зверху шафи. Шафи малюються від кута кімнати до глядача, кожна повністю
+  // (корпус, книги, стінки, напис), щоб ближча перекривала дальшу, а не навпаки.
+  const DD = 0.8, TOP = 4.32, Z0 = 0.78, RH = 0.575, OP = 0.505, BW = 0.226, SW = 1.6;
+  const shelves = assignSlots(v.categories).sort((p, q) => SLOTS[p.slot].t - SLOTS[q.slot].t);
+  const bookMin = bookUnit(Math.max(0, ...catMin.values()));
+  const books: BookState = { day: v.day, unit: bookMin, counts: {} };
   const hits: Hit[] = [];
-  const signs: string[] = [];
+  const cabinets: string[] = [];
   for (const k of shelves) {
     const slot = SLOTS[k.slot];
-    const L = slot.w === 'L', sw = L ? 1.7 : 1.66, t0 = slot.t, t1 = slot.t + sw;
+    const L = slot.w === 'L', t0 = slot.t, t1 = slot.t + SW;
     const M = (t: number, d: number, z: number) => (L ? P(d, t, z) : P(t, d, z));
     const front = L ? m.r : m.l, side = L ? m.l : m.r;
     const kc = color(k.color);
-    const fq = (a: number, b: number, z0: number, z1: number, d: number, cl: string, o = 1) => A.q([M(a, d, z0), M(b, d, z0), M(b, d, z1), M(a, d, z1)], cl, o);
-    A.q([M(t0, 0, 3.95), M(t1, 0, 3.95), M(t1, DD, 3.95), M(t0, DD, 3.95)], m.top);
-    fq(t0, t1, 0, 3.95, DD, front);
-    A.q([M(t1, 0, 0), M(t1, DD, 0), M(t1, DD, 3.95), M(t1, 0, 3.95)], side);
-    const rowsZ = [2.05, 0.85];
-    for (const z of rowsZ) {
-      fq(t0 + 0.09, t1 - 0.09, z, z + 1.12, DD, m.nich);
-      A.q([M(t0 + 0.09, DD, z), M(t1 - 0.09, DD, z), M(t1 - 0.35, DD - 0.3, z), M(t0 + 0.09, DD - 0.3, z)], m.shelf);
-    }
-    const apps = appsBy.get(k.id) ?? [];
-    const vols = volumes(apps);
-    const gap = 0.02, cap = t1 - 0.09 - (t0 + 0.2);
-    const need = vols.reduce((s, b) => s + b.m * 0.017 + gap, 0);
-    const scale = need > 2 * cap ? (2 * cap) / need : 1;
-    let row = 0, x = t0 + 0.2;
-    vols.forEach((b, i) => {
-      const w = Math.max(0.04, b.m * 0.017 * scale);
-      if (x + w > t1 - 0.09 + 1e-6 && row === 0) { row = 1; x = t0 + 0.2; }
-      if (x + w > t1 - 0.09 + 1e-6) return;
-      const z = rowsZ[row];
-      const hh = [0.98, 0.86, 0.92][(b.idx + i) % 3], cc = shade(kc, [1, 0.86, 1.08][(b.idx + row) % 3]), d = DD - 0.06;
-      A.q([M(x, d, z + hh), M(x + w, d, z + hh), M(x + w, d - 0.2, z + hh), M(x, d - 0.2, z + hh)], '#F3E6C6');
-      fq(x, x + w, z, z + hh, d, L ? cc : shade(cc, 0.93));
-      fq(x + w - 0.035, x + w, z, z + hh, d, shade(cc, 0.7));
-      if (w > 0.12) {
-        fq(x, x + w, z + 0.13, z + 0.18, d, '#2A1A0E', 0.45); fq(x, x + w, z + hh - 0.2, z + hh - 0.15, d, '#2A1A0E', 0.45);
-      }
-      if (w > 0.4) fq(x + w * 0.25, x + w * 0.75, z + hh * 0.42, z + hh * 0.66, d, '#FFF4DA', 0.85);
-      x += w + gap * scale;
-    });
-    fq(t0, t1, 3.24, 3.95, DD, m.corn);
-    fq(t0, t1, 3.17, 3.27, DD, kc);
-    const a = M((t0 + t1) / 2, DD, 3.6), bb = M((t0 + t1) / 2, DD, 0.42), sk = L ? -0.5 : 0.5;
-    const [l1, l2] = splitName(k.name);
+    const C = new Polys();
+    const fq = (a: number, b: number, z0: number, z1: number, d: number, cl: string, o = 1) => C.q([M(a, d, z0), M(b, d, z0), M(b, d, z1), M(a, d, z1)], cl, o);
+    C.q([M(t0, 0, TOP), M(t1, 0, TOP), M(t1, DD, TOP), M(t0, DD, TOP)], m.top);
+    fq(t0, t1, 0, TOP, DD, front);
+    C.q([M(t1, 0, 0), M(t1, DD, 0), M(t1, DD, TOP), M(t1, 0, TOP)], side);
     const minutes = catMin.get(k.id) ?? 0;
+    const apps = (appsBy.get(k.id) ?? []).sort((p, q) => q[1] - p[1]);
+    const list = shelfBooks(minutes, apps.map((a) => a[1]), bookMin);
+    books.counts[k.id] = list.length;
+    const fresh = motion ? newBooks(prev, v.day, bookMin, k.id, list.length) : 0;
+    for (let row = 0; row <= ROWS; row++) {
+      const z = row < ROWS ? Z0 + row * RH : TOP, d = row < ROWS ? DD - 0.02 : DD - 0.2, dp = row < ROWS ? 0.1 : 0.2;
+      if (row < ROWS) {
+        fq(t0 + 0.08, t1 - 0.08, z, z + OP, DD, m.nich);
+        C.q([M(t0 + 0.08, DD, z), M(t1 - 0.08, DD, z), M(t1 - 0.3, DD - 0.26, z), M(t0 + 0.08, DD - 0.26, z)], m.shelf);
+      }
+      // Книги стоять зліва направо на екрані; на лівій стіні це від дальнього краю шафи.
+      const onRow = list.filter((b) => b.row === row).map((b) => {
+        const w = BW * b.frac;
+        const x = L ? t1 - 0.12 - b.col * BW - w : t0 + 0.12 + b.col * BW;
+        return { b, x, w, h: 0.37 + [0, 0.06, 0.03, 0.08, 0.05][(b.i * 3 + row) % 5], c: shade(kc, [1, 0.72, 1.22][b.app % 3]) };
+      });
+      // У межах полиці — від дальньої книги до ближчої (x уздовж стіни росте до глядача).
+      onRow.sort((p, q) => p.x - q.x).forEach((o) => {
+        const isNew = o.b.i >= list.length - fresh;
+        if (isNew) C.out.push(`<g class="bt-book" style="animation-delay:${(o.b.i - (list.length - fresh)) * 60}ms">`);
+        C.q([M(o.x, d, z + o.h), M(o.x + o.w, d, z + o.h), M(o.x + o.w, d - dp, z + o.h), M(o.x, d - dp, z + o.h)], '#F3E6C6');
+        if (row === ROWS) C.q([M(o.x + o.w, d - 0.2, z), M(o.x + o.w, d, z), M(o.x + o.w, d, z + o.h), M(o.x + o.w, d - 0.2, z + o.h)], shade(o.c, 0.7));
+        fq(o.x, o.x + o.w, z, z + o.h, d, L ? o.c : shade(o.c, 0.95));
+        fq(o.x + o.w - 0.03, o.x + o.w, z, z + o.h, d, shade(o.c, 0.62));
+        if (o.w > 0.15) fq(o.x + 0.04, o.x + o.w - 0.065, z + o.h * 0.6, z + o.h * 0.78, d, '#FFF4DA', 0.85);
+        if (isNew) C.out.push('</g>');
+      });
+    }
+    fq(t0, t0 + 0.08, Z0, 3.66, DD, front);
+    fq(t1 - 0.08, t1, Z0, 3.66, DD, front);
+    fq(t0, t1, 3.66, TOP, DD, m.corn);
+    fq(t0, t1, 3.6, 3.68, DD, kc);
+    const a = M((t0 + t1) / 2, DD, 3.98), bb = M((t0 + t1) / 2, DD, 0.4), sk = L ? -0.5 : 0.5;
+    const [l1, l2] = splitName(k.name);
     const nameY = l1 ? a[1] : a[1] - 6;
-    signs.push(
-      html`<g transform="matrix(1 ${sk} 0 1 ${a[0].toFixed(1)} ${nameY.toFixed(1)})"><text x="0" y="-3" text-anchor="middle" font-size="11.5" font-weight="800" fill="${c.sign}">${l1}</text><text x="0" y="10" text-anchor="middle" font-size="11.5" font-weight="800" fill="${c.sign}">${l2}</text></g>` +
-        html`<g transform="matrix(1 ${sk} 0 1 ${bb[0].toFixed(1)} ${bb[1].toFixed(1)})"><rect x="-31" y="-13" width="62" height="25" rx="5" fill="${c.plate}"/><path d="${iconPath(k.icon)}" transform="translate(-27 -8) scale(.68)" fill="none" stroke="${c.plateInk}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><text x="10" y="5" text-anchor="middle" font-size="14" font-weight="800" fill="${c.plateInk}">${hm(minutes)}</text></g>`.s,
+    cabinets.push(
+      `<g data-cab="${esc(k.id)}">` + C.s +
+        html`<g transform="matrix(1 ${sk} 0 1 ${a[0].toFixed(1)} ${nameY.toFixed(1)})"><text x="0" y="-3" text-anchor="middle" font-size="11.5" font-weight="800" fill="${c.sign}">${l1}</text><text x="0" y="10" text-anchor="middle" font-size="11.5" font-weight="800" fill="${c.sign}">${l2}</text></g>` +
+        html`<g transform="matrix(1 ${sk} 0 1 ${bb[0].toFixed(1)} ${bb[1].toFixed(1)})"><rect x="-31" y="-13" width="62" height="25" rx="5" fill="${c.plate}"/><path d="${iconPath(k.icon)}" transform="translate(-27 -8) scale(.68)" fill="none" stroke="${c.plateInk}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><text x="10" y="5" text-anchor="middle" font-size="14" font-weight="800" fill="${c.plateInk}">${hm(minutes)}</text></g>`.s +
+        '</g>',
     );
-    const ha = L ? P(DD, t1, 0) : P(t0, DD, 0);
+    // Наведення — точно за контуром шафи (разом із книгами зверху), щоб підказка стала поруч, а не на ній.
+    const zTop = list.some((b) => b.row === ROWS) ? TOP + 0.48 : TOP;
+    const corners: Pt[] = [];
+    for (const t of [t0, t1]) for (const dd of [0, DD]) for (const zz of [0, zTop]) corners.push(M(t, dd, zz));
     hits.push({
       key: 'cat:' + k.id,
-      x: ha[0],
-      y: (L ? P(DD, t0, 0)[1] : ha[1]) - 3.95 * U,
-      w: sw * U,
-      hh: 3.95 * U + 0.85 * U,
+      ...outline(corners),
       open: minutes > 0 ? k.id : undefined,
       title: k.name,
       value: minutes > 0 ? long(minutes) : 'Немає записів',
-      rows: apps.slice(0, 5).map(([app, mm]) => ({ a: app, b: long(mm) })),
+      rows: apps.slice(0, 5).map(([app, mm]) => ({ a: app, b: long(mins(mm * MIN)) })),
     });
   }
 
   // тумба під годинником
-  A.box(4.35, 0, 0, 5.95, 0.7, 1.15, m.top, m.r, m.l);
-  A.q([P(4.45, 0.7, 0.15), P(5.11, 0.7, 0.15), P(5.11, 0.7, 1), P(4.45, 0.7, 1)], shade(m.l, 0.82));
-  A.q([P(5.19, 0.7, 0.15), P(5.85, 0.7, 0.15), P(5.85, 0.7, 1), P(5.19, 0.7, 1)], shade(m.l, 0.82));
+  const B = new Polys();
+  B.box(4.35, 0, 0, 5.95, 0.7, 1.15, m.top, m.r, m.l);
+  B.q([P(4.45, 0.7, 0.15), P(5.11, 0.7, 0.15), P(5.11, 0.7, 1), P(4.45, 0.7, 1)], shade(m.l, 0.82));
+  B.q([P(5.19, 0.7, 0.15), P(5.85, 0.7, 0.15), P(5.85, 0.7, 1), P(5.19, 0.7, 1)], shade(m.l, 0.82));
 
   // годинник: стрілки показують «зараз» (або кінець запису для минулого дня)
   const ck = P(4.97, 0, 3.62);
@@ -378,7 +400,8 @@ export function renderRoom(v: DayView, st: Status, mood: Mood, motion: boolean, 
 <defs><radialGradient id="glow"><stop offset="0" stop-color="#FFC966" stop-opacity=".55"/><stop offset=".45" stop-color="#FFB347" stop-opacity=".18"/><stop offset="1" stop-color="#FFB347" stop-opacity="0"/></radialGradient></defs>
 <ellipse cx="780" cy="556" rx="484" ry="240" fill="${c.halo}"/>
 ${polys.s}
-${signs.join('')}
+${cabinets.join('')}
+${B.s}
 <g transform="matrix(.84 .42 0 .84 ${ck[0].toFixed(1)} ${ck[1].toFixed(1)})">
 <circle r="50" fill="${c.clockRim}"/><circle r="45" fill="${c.clockFace}"/>${arcs}
 <g fill="${c.clockInk}" font-size="12.5" font-weight="800" text-anchor="middle"><text x="0" y="-18">12</text><text x="24" y="4">3</text><text x="0" y="28">6</text><text x="-24" y="4">9</text></g>
@@ -435,7 +458,7 @@ ${hasData ? html`<div style="display:flex;flex-direction:column;gap:12px">${sort
 </aside>`;
 
   const legend = hasData
-    ? html`<div class="legend"><div style="font-weight:800;color:var(--ink)">Як читати кімнату</div><div>Товщина книги: час у програмі</div><div>Поділка свічки: 15 хв фокусу</div><div>1 коробка: ${crates ? '100' : '10'} перетягувань</div><div>1 слід: ${per} перемикань вікон</div></div>`
+    ? html`<div class="legend"><div style="font-weight:800;color:var(--ink)">Як читати кімнату</div><div>1 книга: ${bookMin} хв, повна полиця: ${shelfText(bookMin * PER)}</div><div>Відтінок книги: інша програма</div><div>Поділка свічки: 15 хв фокусу</div><div>1 коробка: ${crates ? '100' : '10'} перетягувань</div><div>1 слід: ${per} перемикань вікон</div></div>`
     : raw('');
 
   // картки: порожньо, пауза, минулий день
@@ -470,7 +493,13 @@ ${top ? html`<p style="margin-top:18px">Найбільше часу: ${top.name}
 <div class="row"><button class="pbtn" type="button" data-act="dismiss-end">Оглянути кімнату</button><button class="pbtn line" type="button" data-nav="week" data-date="${v.day}">Порівняти з тижнем</button></div></section>`;
   }
 
-  return { svg, tags, hits, sidebar, legend, card, paused, live: motion && !paused };
+  return { svg, tags, hits, sidebar, legend, card, paused, live: motion && !paused, books };
+}
+
+/** «30 хв», «1 год», «1,5 год» — місткість полиці для легенди. */
+function shelfText(min: number): string {
+  if (min < 60) return min + ' хв';
+  return String(min / 60).replace('.', ',') + ' год';
 }
 
 function dateText(v: DayView): string {
@@ -502,7 +531,7 @@ export function hitsHtml(hits: Hit[]): Raw {
     hits
       .map((h) => {
         const label = h.title + ': ' + h.value + (h.rows.length ? '. ' + h.rows.map((r) => r.a + ' ' + r.b).join(', ') : '');
-        return `<button type="button" class="bt-hit${h.open ? '' : ' static'}" data-hit="${esc(h.key)}"${h.open ? ` data-open="${esc(h.open)}"` : ''} aria-label="${esc(label)}" style="left:${h.x.toFixed(1)}px;top:${h.y.toFixed(1)}px;width:${h.w.toFixed(1)}px;height:${h.hh.toFixed(1)}px"></button>`;
+        return `<button type="button" class="bt-hit${h.open ? '' : ' static'}" data-hit="${esc(h.key)}"${h.open ? ` data-open="${esc(h.open)}"` : ''} aria-label="${esc(label)}" style="left:${h.x.toFixed(1)}px;top:${h.y.toFixed(1)}px;width:${h.w.toFixed(1)}px;height:${h.hh.toFixed(1)}px${h.clip ? `;clip-path:polygon(${h.clip})` : ''}"></button>`;
       })
       .join(''),
   );

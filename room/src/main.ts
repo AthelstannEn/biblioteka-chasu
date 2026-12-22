@@ -5,6 +5,7 @@ import { api, type DayView, type Rules, type Status, type WeekView } from './api
 import { renderBook, bookActions, type BookUi } from './book';
 import { renderCharts } from './charts';
 import { clockUtcRange, hitsHtml, renderRoom, tipHtml, type Hit, type Mood } from './room';
+import type { BookState } from './shelf';
 import { renderSettings, settingsActions, type SettingsUi } from './settings';
 import { html, raw, type Raw } from './h';
 import { renderWeek, weekActions } from './week';
@@ -50,6 +51,8 @@ const ctx: Ctx = {
 
 let hits: Hit[] = [];
 let tipKey: string | null = null;
+/** Книги, що вже стоять на полицях: нові з’являються з анімацією (shelf.ts). */
+let bookState: BookState | null = null;
 const endDismissed = new Set<string>();
 let toastMsg: { text: string; err: boolean } | null = null;
 let toastTimer = 0;
@@ -143,8 +146,9 @@ function body(): Raw {
   switch (ctx.view) {
     case 'room': {
       if (!ctx.day) return raw('');
-      const out = renderRoom(ctx.day, st, m, st.room.motion, endDismissed.has(ctx.day.day));
+      const out = renderRoom(ctx.day, st, m, st.room.motion, endDismissed.has(ctx.day.day), bookState);
       hits = out.hits;
+      bookState = out.books;
       return html`<div class="${out.live ? 'bt-live' : 'bt-still'}">${out.svg}${out.paused ? '' : html`${out.tags}${hitsHtml(out.hits)}`}</div>${out.sidebar}${out.legend}<div id="tip">${tipHtml(hits.find((h) => h.key === tipKey))}</div>${out.card}`;
     }
     case 'book':
