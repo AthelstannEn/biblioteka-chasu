@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "categories": [
+    { "id": "docs", "name": "Документи і ТЗ", "color": "#E8AE35", "icon": "doc" },
+    { "id": "meetings", "name": "Зустрічі", "color": "#E0693F", "icon": "camera" },
+    { "id": "data", "name": "Дані й аналітика", "color": "#4C98C4", "icon": "chart" },
+    { "id": "comms", "name": "Комунікація", "color": "#86B86E", "icon": "chat" },
+    { "id": "proto", "name": "Прототипи й презентації", "color": "#B48ACB", "icon": "screen" },
+    { "id": "browser", "name": "Браузер", "color": "#6CCFC4", "icon": "globe" },
+    { "id": "learning", "name": "Навчання", "color": "#F0DDAE", "icon": "cap" },
+    { "id": "other", "name": "Інше", "color": "#A3AFBA", "icon": "dots" }
+  ],
+  "browsers": [
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+    "vivaldi.exe", "arc.exe", "browser.exe", "zen.exe", "librewolf.exe"
+  ],
+  "app_names": {
+    "winword.exe": "Word",
+    "excel.exe": "Excel",
+    "powerpnt.exe": "PowerPoint",
+    "outlook.exe": "Outlook",
+    "olk.exe": "Outlook",
+    "onenote.exe": "OneNote",
+    "visio.exe": "Visio",
+    "ms-teams.exe": "Teams",
+    "teams.exe": "Teams",
+    "zoom.exe": "Zoom",
+    "slack.exe": "Slack",
+    "telegram.exe": "Telegram",
+    "viber.exe": "Viber",
+    "discord.exe": "Discord",
+    "figma.exe": "Figma",
+    "pbidesktop.exe": "Power BI",
+    "chrome.exe": "Chrome",
+    "msedge.exe": "Edge",
+    "firefox.exe": "Firefox",
+    "brave.exe": "Brave",
+    "opera.exe": "Opera",
+    "code.exe": "VS Code",
+    "notepad.exe": "Блокнот",
+    "notepad++.exe": "Notepad++",
+    "explorer.exe": "Провідник",
+    "acrobat.exe": "Acrobat",
+    "acrord32.exe": "Acrobat Reader",
+    "windowsterminal.exe": "Термінал"
+  },
+  "meetings": {
+    "processes": ["ms-teams.exe", "teams.exe", "zoom.exe", "cpthost.exe"],
+    "browser_titles": ["*Google Meet*", "Meet - *", "Meet – *", "*Zoom Meeting*", "*Microsoft Teams*Meeting*"]
+  },
+  "rules": [
+    { "process": "@browser", "title": "*Google Meet*", "category": "meetings", "app": "Google Meet" },
+    { "process": "@browser", "title": "Meet - *", "category": "meetings", "app": "Google Meet" },
+    { "process": "@browser", "title": "*Confluence*", "category": "docs", "app": "Confluence" },
+    { "process": "@browser", "title": "*Jira*", "category": "docs", "app": "Jira" },
+    { "process": "@browser", "title": "*Google Docs*", "category": "docs", "app": "Google Docs" },
+    { "process": "@browser", "title": "*Документи Google*", "category": "docs", "app": "Google Docs" },
+    { "process": "@browser", "title": "*Notion*", "category": "docs", "app": "Notion" },
+    { "process": "@browser", "title": "*Google Sheets*", "category": "data", "app": "Google Sheets" },
+    { "process": "@browser", "title": "*Таблиці Google*", "category": "data", "app": "Google Sheets" },
+    { "process": "@browser", "title": "*Power BI*", "category": "data", "app": "Power BI" },
+    { "process": "@browser", "title": "*Looker Studio*", "category": "data", "app": "Looker Studio" },
+    { "process": "@browser", "title": "*Gmail*", "category": "comms", "app": "Gmail" },
+    { "process": "@browser", "title": "*Outlook*", "category": "comms", "app": "Outlook" },
+    { "process": "@browser", "title": "*Slack*", "category": "comms", "app": "Slack" },
+    { "process": "@browser", "title": "*Telegram*", "category": "comms", "app": "Telegram" },
+    { "process": "@browser", "title": "*Figma*", "category": "proto", "app": "Figma" },
+    { "process": "@browser", "title": "*Miro*", "category": "proto", "app": "Miro" },
+    { "process": "@browser", "title": "*Google Slides*", "category": "proto", "app": "Google Slides" },
+    { "process": "@browser", "title": "*Презентації Google*", "category": "proto", "app": "Google Slides" },
+    { "process": "@browser", "title": "*YouTube*", "category": "learning", "app": "YouTube" },
+    { "process": "@browser", "title": "*Coursera*", "category": "learning", "app": "Coursera" },
+    { "process": "@browser", "title": "*Udemy*", "category": "learning", "app": "Udemy" },
+    { "process": "@browser", "title": "*Prometheus*", "category": "learning", "app": "Prometheus" },
+    { "process": "@browser", "title": "*Wikipedia*", "category": "learning", "app": "Wikipedia" },
+    { "process": "@browser", "title": "*Вікіпедія*", "category": "learning", "app": "Wikipedia" },
+    { "process": "WINWORD.EXE", "title": "*", "category": "docs" },
+    { "process": "ONENOTE.EXE", "title": "*", "category": "docs" },
+    { "process": "Acrobat.exe", "title": "*", "category": "docs" },
+    { "process": "AcroRd32.exe", "title": "*", "category": "docs" },
+    { "process": "notepad++.exe", "title": "*", "category": "docs" },
+    { "process": "EXCEL.EXE", "title": "*", "category": "data" },
+    { "process": "PBIDesktop.exe", "title": "*", "category": "data" },
+    { "process": "ms-teams.exe", "title": "*", "category": "meetings" },
+    { "process": "Teams.exe", "title": "*", "category": "meetings" },
+    { "process": "Zoom.exe", "title": "*", "category": "meetings" },
+    { "process": "OUTLOOK.EXE", "title": "*", "category": "comms" },
+    { "process": "olk.exe", "title": "*", "category": "comms" },
+    { "process": "slack.exe", "title": "*", "category": "comms" },
+    { "process": "Telegram.exe", "title": "*", "category": "comms" },
+    { "process": "Viber.exe", "title": "*", "category": "comms" },
+    { "process": "Discord.exe", "title": "*", "category": "comms" },
+    { "process": "Figma.exe", "title": "*", "category": "proto" },
+    { "process": "POWERPNT.EXE", "title": "*", "category": "proto" },
+    { "process": "VISIO.EXE", "title": "*", "category": "proto" },
+    { "process": "@browser", "title": "*", "category": "browser" }
+  ],
+  "exclusions": [
+    {
+      "name": "Банківські сайти",
+      "patterns": [
+        { "title": "*Приват24*" }, { "title": "*Privat24*" }, { "title": "*monobank*" },
+        { "title": "*Монобанк*" }, { "title": "*Ощадбанк*" }, { "title": "*ПУМБ*" },
+        { "title": "*Raiffeisen*" }, { "title": "*Райффайзен*" }, { "title": "*A-Bank*" }
+      ]
+    },
+    {
+      "name": "Менеджер паролів",
+      "patterns": [
+        { "process": "KeePass.exe" }, { "process": "KeePassXC.exe" }, { "process": "1Password.exe" },
+        { "process": "Bitwarden.exe" }, { "title": "*Bitwarden*" }, { "title": "*1Password*" }
+      ]
+    },
+    {
+      "name": "Вікна інкогніто",
+      "patterns": [
+        { "title": "*InPrivate*" }, { "title": "*Incognito*" }, { "title": "*Інкогніто*" },
+        { "title": "*Private Browsing*" }, { "title": "*Приватний перегляд*" }
+      ]
+    },
+    {
+      "name": "*особисте*",
+      "patterns": [{ "title": "*особисте*" }]
+    }
+  ]
+}
