@@ -211,5 +211,14 @@ pub fn export_icons(dir: &std::path::Path) -> std::io::Result<()> {
         }
         write_ico(&dir.join(name), &images)?;
     }
+    // Іконка програми (exe, ярлики, «Програми й компоненти») — новий чорно-білий кіт.
+    let mut images = Vec::new();
+    for size in [16, 20, 24, 32, 40, 48, 64, 128, 256] {
+        let mut c = Canvas::new(size as u32, size as u32, 1.0).ok_or(std::io::ErrorKind::Other)?;
+        let s = size as f32 / 68.0;
+        paint::draw_cat(&mut c, -4.0 * s, (size as f32 - 64.0 * s) / 2.0 - 2.0 * s, s, true, paint::Theme::Evening);
+        images.push((size, c.bgra_straight()));
+    }
+    write_ico(&dir.join("app.ico"), &images)?;
     Ok(())
 }

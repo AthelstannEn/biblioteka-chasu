@@ -1,0 +1,30 @@
+#pragma code_page(65001)
+#include <winver.h>
+
+1 ICON "@ICON@"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @VER_COMMAS@
+PRODUCTVERSION @VER_COMMAS@
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "042204B0"
+    BEGIN
+      VALUE "CompanyName", "Бібліотека часу"
+      VALUE "FileDescription", "Бібліотека часу: локальний облік часу (без мережі)"
+      VALUE "FileVersion", "@VER_STR@"
+      VALUE "InternalName", "collector"
+      VALUE "LegalCopyright", "Дані зберігаються лише на цьому комп'ютері"
+      VALUE "OriginalFilename", "collector.exe"
+      VALUE "ProductName", "Бібліотека часу"
+      VALUE "ProductVersion", "@VER_STR@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0422, 1200
+  END
+END

@@ -1,0 +1,124 @@
+﻿; Інсталятор «Бібліотеки часу» (Inno Setup 6).
+; Збірка: tools\build-installer.ps1 (спершу cargo build --release).
+;
+; За замовчуванням — для поточного користувача, без прав адміністратора,
+; у %LOCALAPPDATA%\Programs\BibliotekaChasu. Якщо в діалозі вибрати «для всіх
+; користувачів» (потрібні права адміністратора), можна ще й заборонити програмі
+; мережу правилом брандмауера Windows.
+
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+#define AppName "Бібліотека часу"
+#define FwRule "BibliotekaChasu - no network"
+
+[Setup]
+AppId={{DBBBB1F9-23CF-47EC-B023-5F1273756394}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher={#AppName}
+AppComments=Локальний облік часу за комп'ютером. Без мережі: дані не залишають цей пристрій.
+VersionInfoVersion={#AppVersion}
+VersionInfoDescription={#AppName}: інсталятор
+DefaultDirName={autopf}\BibliotekaChasu
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+; Windows 10 1809+: потрібні API шрифтів DirectWrite зі змінними осями.
+MinVersion=10.0.17763
+InfoBeforeFile=privacy.txt
+OutputDir=..\dist
+OutputBaseFilename=BibliotekaChasu-Setup-{#AppVersion}
+SetupIconFile=..\assets\icons\app.ico
+UninstallDisplayIcon={app}\collector.exe
+UninstallDisplayName={#AppName}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=no
+; Підпис коду (коли буде сертифікат): у build-installer.ps1 задати SignTool, тоді
+; підписуються і exe всередині, і сам інсталятор, і деінсталятор.
+#ifdef UseSignTool
+SignTool=signtool
+SignedUninstaller=yes
+#endif
+
+[Languages]
+Name: "uk"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Ярлик на робочому столі"
+Name: "autostart"; Description: "Запускати разом з Windows (запис іде у фоні)"
+Name: "firewall"; Description: "Заборонити програмі мережу в брандмауері Windows"; Check: IsAdminInstallMode
+
+[Files]
+Source: "..\target\release\collector.exe"; DestDir: "{app}"; Flags: ignoreversion signonce
+Source: "..\target\release\chas.exe"; DestDir: "{app}"; Flags: ignoreversion signonce
+Source: "..\tools\audit.ps1"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\SECURITY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\fonts\OFL.txt"; DestDir: "{app}\licenses"; DestName: "fonts-OFL.txt"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\collector.exe"; Comment: "Показати віджет «Бібліотеки часу»"
+Name: "{autoprograms}\{#AppName} — перевірка безпеки"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoExit -ExecutionPolicy Bypass -File ""{app}\tools\audit.ps1"""; Comment: "Мережа, CPU, GPU, пам'ять, підпис"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\collector.exe"; Tasks: desktopicon; Comment: "Показати віджет «Бібліотеки часу»"
+
+[Registry]
+; Те саме значення, яке перемикає сам збирач (autostart.rs).
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BibliotekaChasu"; ValueData: """{app}\collector.exe"""; Tasks: autostart; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=out action=block program=""{app}\collector.exe"" enable=yes"; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=in action=block program=""{app}\collector.exe"" enable=yes"; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FwRule}"" dir=out action=block program=""{app}\chas.exe"" enable=yes"; Flags: runhidden; Tasks: firewall
+; Після встановлення — запустити від імені звичайного користувача, навіть якщо інсталятор мав права адміністратора.
+Filename: "{app}\collector.exe"; Description: "Запустити «{#AppName}»"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#FwRule}"""; Flags: runhidden; RunOnceId: "DelFwRule"; Check: IsAdminInstallMode
+
+[Code]
+// Зупинити збирач коректно (він запише останній пакет), щоб файли не були зайняті.
+procedure StopCollector();
+var
+  Code, I: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM collector.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  for I := 1 to 20 do
+  begin
+    Exec(ExpandConstant('{sys}\cmd.exe'), '/c tasklist /FI "IMAGENAME eq collector.exe" | find /I "collector.exe" >nul', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    if Code <> 0 then Exit;
+    Sleep(250);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopCollector();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopCollector();
+  Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Data: String;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    Data := ExpandConstant('{localappdata}\BibliotekaChasu');
+    if DirExists(Data) and not UninstallSilent() then
+      if MsgBox('Видалити й записані дані (історію часу, налаштування й правила)?' + #13#10 + Data + #13#10#13#10 +
+                'Якщо залишити, після повторного встановлення історія збережеться.',
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        DelTree(Data, True, True, True);
+  end;
+end;

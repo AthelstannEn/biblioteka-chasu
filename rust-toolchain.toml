@@ -1,0 +1,5 @@
+# Фіксована версія Rust: однакова на машині розробника і в CI (відтворювана збірка).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

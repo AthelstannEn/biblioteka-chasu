@@ -3,6 +3,7 @@
 
 mod app;
 mod autostart;
+mod limits;
 mod paint;
 mod log;
 mod paths;
@@ -50,6 +51,15 @@ fn main() {
         }
         return;
     };
+
+    let lim = limits::apply();
+    log::write(&format!(
+        "межі Windows: CPU ≤ {} %, пам'ять ≤ {} МБ — {}; режим ефективності — {}",
+        limits::CPU_CAP_PERCENT,
+        limits::MEMORY_CAP_MB,
+        if lim.job { "увімкнено" } else { "не вдалося" },
+        if lim.eco { "увімкнено" } else { "не вдалося" },
+    ));
 
     std::panic::set_hook(Box::new(|info| {
         log::write(&format!("паніка: {info}"));

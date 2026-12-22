@@ -1,0 +1,55 @@
+# Реліз: збірка, тести, перевірка залежностей і безпеки, інсталятор, контрольні суми.
+# Запускається лише на тег v* або вручну — не на кожен пуш.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write      # створити реліз
+  id-token: write      # атестація походження
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (версія з rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Тести
+        run: cargo test --workspace --locked
+
+      - name: Залежності (ліцензії, RustSec, джерела)
+        run: |
+          cargo install --locked cargo-deny
+          cargo deny check
+
+      - name: Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Інсталятор і SHA256SUMS
+        run: powershell -ExecutionPolicy Bypass -File tools/build-installer.ps1 -Iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+
+      - name: Перевірка безпеки (імпорти exe, підпис, суми)
+        run: powershell -ExecutionPolicy Bypass -File tools/audit.ps1 -Dir target/release
+
+      # Атестації для приватних репозиторіїв доступні лише в GitHub Enterprise Cloud.
+      - name: Атестація походження
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.exe
+            target/release/collector.exe
+            target/release/chas.exe
+
+      - name: Реліз
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/*.exe dist/SHA256SUMS.txt --draft --title "${{ github.ref_name }}" --notes "Перевірка: SECURITY.md. Контрольні суми: SHA256SUMS.txt."
