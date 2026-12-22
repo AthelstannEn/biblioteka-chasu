@@ -5,6 +5,7 @@
 //! Опитування вікна немає: таймер раз на 10 с лише перевіряє неактивність,
 //! сон і північ.
 
+use crate::catmotion::{FocusWatch, Motion};
 use crate::menu::{self, Act, Anchor, Menu, MenuView, WidgetChoice};
 use crate::paint::{self, Fonts};
 use crate::paths::Paths;
@@ -16,7 +17,7 @@ use crate::{autostart, logf, win};
 use chas_core::db::Db;
 use chas_core::model::{InputCounts, MinuteInputs};
 use chas_core::rules::Rules;
-use chas_core::settings::Settings;
+use chas_core::settings::{CatMotion, Settings};
 use chas_core::time::{day_start_utc, fmt_clock, fmt_duration, fmt_hmm, local_day, next_local_midnight, DAY, MIN};
 use chas_core::tracker::{FgWindow, Status, Tracker, TrackerConfig};
 use std::cell::RefCell;
@@ -24,8 +25,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::RegisterPowerSettingNotification;
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -46,6 +48,8 @@ const TIMER_TITLE: usize = 3;
 const TIMER_RESUME: usize = 4;
 const TIMER_TASKBAR: usize = 5;
 const TIMER_FULLSCREEN: usize = 6;
+/// Наступний кадр кота (SetCoalescableTimer, одноразово; між рухами не стоїть).
+const TIMER_CAT: usize = 7;
 /// Як часто перевіряти, чи не відкрито повноекранну програму (відео на весь екран
 /// в тому самому вікні браузера не змінює переднє вікно, тож лише подій замало).
 const FULLSCREEN_MS: u32 = 2_000;
@@ -71,6 +75,10 @@ const WTS_SESSION_UNLOCK: u32 = 0x8;
 const PBT_APMSUSPEND: u32 = 0x4;
 const PBT_APMRESUMESUSPEND: u32 = 0x7;
 const PBT_APMRESUMEAUTOMATIC: u32 = 0x12;
+const PBT_APMPOWERSTATUSCHANGE: u32 = 0xA;
+const PBT_POWERSETTINGCHANGE: u32 = 0x8013;
+/// GUID_POWER_SAVING_STATUS: економія заряду (Battery saver / Energy saver).
+const GUID_POWER_SAVING_STATUS: windows::core::GUID = windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -124,6 +132,17 @@ pub struct App {
     today_start: i64,
     purged_day: i64,
     stopped: bool,
+    /// Кіт у віджеті: який кадр і коли наступний (catmotion.rs).
+    cat: Motion,
+    focus: FocusWatch,
+    /// На коли стоїть TIMER_CAT (монотонні мс), щоб не переставляти той самий.
+    cat_due: Option<i64>,
+    /// Кадрів кота показано з останньої зміни режиму, і відколи (для вимірів у журналі).
+    cat_frames: u64,
+    cat_frames_since: i64,
+    /// Економія заряду ввімкнена; ефекти анімації Windows увімкнені.
+    power_saving: bool,
+    anim_effects: bool,
 }
 
 fn tracker_config(s: &Settings) -> TrackerConfig {
@@ -204,6 +223,10 @@ pub fn run(paths: Paths) -> Result<(), String> {
         SetTimer(hwnd, TIMER_TICK, TICK_MS, None);
         SetTimer(hwnd, TIMER_FLUSH, settings.flush_interval_sec * 1000, None);
         SetTimer(hwnd, TIMER_FULLSCREEN, FULLSCREEN_MS, None);
+        if let Err(e) = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE) {
+            logf!("RegisterPowerSettingNotification: {e}");
+        }
+        let cat_mode = settings.widget.cat_motion;
 
         let app = App {
             paths,
@@ -236,6 +259,13 @@ pub fn run(paths: Paths) -> Result<(), String> {
             today_start: 0,
             purged_day: i64::MIN,
             stopped: false,
+            cat: Motion::new(cat_mode, now as u64 ^ 0x9E37_79B9_7F4A_7C15),
+            focus: FocusWatch::default(),
+            cat_due: None,
+            cat_frames: 0,
+            cat_frames_since: win::mono_ms(),
+            power_saving: win::power_saving(),
+            anim_effects: win::animation_effects(),
         };
         APP.with(|c| *c.borrow_mut() = Some(app));
         logf!("запуск, версія {}", env!("CARGO_PKG_VERSION"));
@@ -409,6 +439,13 @@ impl App {
             self.refresh_ui(false);
         }
         if let Some(c) = raw.counts {
+            if c.clicks + c.keys + c.scrolls > 0
+                && self.settings.widget.cat_motion == CatMotion::Lively
+                && self.cat.typing(win::mono_ms())
+            {
+                self.show_cat_frame();
+                self.schedule_cat(win::mono_ms());
+            }
             self.add_counts(c);
         }
     }
@@ -419,6 +456,15 @@ impl App {
 
     /// Остання мить чужого введення. GetLastInputInfo бачить і кліки по нашому
     /// віджету чи меню; їх відкидаємо, щоб вони не виводили з неактивності.
+    /// Скільки мс тому було чуже введення — лише читає, нічого не змінює в обліку (для кота).
+    fn input_ago(&self) -> i64 {
+        let now = win::now_ms();
+        let li = win::last_input_ms(now);
+        let last =
+            if li > self.own_input_ms + OWN_INPUT_SLACK_MS { li.max(self.foreign_input_ms) } else { self.foreign_input_ms };
+        now - last
+    }
+
     fn effective_last_input(&mut self, now: i64) -> i64 {
         let li = win::last_input_ms(now);
         if li > self.own_input_ms + OWN_INPUT_SLACK_MS {
@@ -544,6 +590,15 @@ impl App {
 
     pub fn on_power(&mut self, code: u32) {
         let now = win::now_ms();
+        if code == PBT_POWERSETTINGCHANGE || code == PBT_APMPOWERSTATUSCHANGE {
+            let ps = win::power_saving();
+            if ps != self.power_saving {
+                self.power_saving = ps;
+                logf!("економія заряду: {}", if ps { "увімкнено, кіт не рухається" } else { "вимкнено" });
+                self.update_cat();
+            }
+            return;
+        }
         match code {
             PBT_APMSUSPEND => {
                 self.tracker.on_suspend(now);
@@ -766,6 +821,9 @@ impl App {
         w.show(show);
         if show {
             self.refresh_ui(false);
+        } else {
+            // Сховано (зокрема під повноекранною програмою): кіт стоїть, таймера немає.
+            self.update_cat();
         }
     }
 
@@ -990,6 +1048,7 @@ impl App {
                 }
             }
         }
+        self.update_cat();
         if let (Some(w), Some(f)) = (self.widget.as_mut(), self.fonts.as_mut()) {
             if w.is_visible() || force_tray {
                 if let Err(e) = w.render(f, &view) {
@@ -997,6 +1056,121 @@ impl App {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------------- кіт у віджеті
+
+    /// Звести стан кота з усім, що на нього впливає, і поставити (або зняти) таймер.
+    /// Повна зупинка — віджет сховано (зокрема під повноекранною програмою), екран
+    /// заблоковано, економія заряду, вимкнені ефекти анімації Windows або режим «Без руху».
+    /// Кіт лише показує стан: нічого звідси не потрапляє в облік.
+    fn update_cat(&mut self) {
+        let now = win::mono_ms();
+        let status = self.tracker.status();
+        let mode = self.settings.widget.cat_motion;
+        let visible = self.widget.as_ref().is_some_and(|w| w.is_visible());
+        let running = visible && !matches!(status, Status::Away) && !self.power_saving && self.anim_effects;
+        let awake = matches!(status, Status::Active | Status::Excluded);
+        if mode != self.cat.mode() {
+            let mins = (now - self.cat_frames_since) as f64 / 60_000.0;
+            logf!(
+                "кіт: режим {:?} → {:?}; попередній показав {} кадрів за {:.1} хв",
+                self.cat.mode(),
+                mode,
+                self.cat_frames,
+                mins
+            );
+            self.cat_frames = 0;
+            self.cat_frames_since = now;
+            self.cat.set_mode(now, mode);
+            if let Some(w) = self.widget.as_mut() {
+                w.set_cat_mode(mode);
+            }
+        }
+        self.cat.set_running(now, running);
+        self.cat.set_awake(now, awake);
+        if mode == CatMotion::Lively && awake {
+            let ago = self.input_ago();
+            if ago < 1_000 {
+                self.cat.typing(now);
+            }
+        }
+        // Нагорода за 30 хв фокусу в одній полиці.
+        let shelf = if matches!(status, Status::Active) { self.current_shelf_id() } else { None };
+        if self.focus.update(win::now_ms(), shelf.as_deref()) {
+            self.cat.reward(now);
+        }
+        self.show_cat_frame();
+        self.schedule_cat(now);
+    }
+
+    fn show_cat_frame(&mut self) {
+        let f = self.cat.frame();
+        if let Some(w) = self.widget.as_mut() {
+            let before = w.cat_frame();
+            if let Err(e) = w.set_cat(f) {
+                logf!("кадр кота: {e}");
+            }
+            if before != f {
+                self.cat_frames += 1;
+            }
+        }
+    }
+
+    fn schedule_cat(&mut self, now: i64) {
+        let due = self.cat.next_due();
+        if due == self.cat_due {
+            return;
+        }
+        self.cat_due = due;
+        unsafe {
+            match due {
+                Some(t) => {
+                    let delay = (t - now).clamp(USER_TIMER_MINIMUM as i64, 60_000) as u32;
+                    // Кадри руху — майже точно; очікування наступного руху (секунди) Windows
+                    // може зсунути до 1/8, щоб пробудити процесор разом з іншими таймерами.
+                    let tolerance = if delay < 1_000 { 10 } else { (delay / 8).min(1_000) };
+                    SetCoalescableTimer(self.hwnd, TIMER_CAT, delay, None, tolerance);
+                }
+                None => {
+                    let _ = KillTimer(self.hwnd, TIMER_CAT);
+                }
+            }
+        }
+    }
+
+    pub fn on_cat_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_CAT);
+        }
+        self.cat_due = None;
+        let now = win::mono_ms();
+        // «Жвавий»: друк і рухи миші видно лише за часом останнього введення (клавіатуру
+        // окремо збирач не слухає, якщо не ввімкнено підрахунок натискань).
+        if self.settings.widget.cat_motion == CatMotion::Lively {
+            let ago = self.input_ago();
+            if ago < 1_000 {
+                self.cat.typing(now);
+            }
+        }
+        self.cat.advance(now);
+        self.show_cat_frame();
+        self.schedule_cat(now);
+    }
+
+    pub fn on_system_settings(&mut self) {
+        let on = win::animation_effects();
+        if on != self.anim_effects {
+            self.anim_effects = on;
+            logf!("ефекти анімації Windows: {}", if on { "увімкнено" } else { "вимкнено, кіт не рухається" });
+            self.update_cat();
+        }
+    }
+
+    /// Id полиці поточного вікна (для сесії фокусу).
+    fn current_shelf_id(&self) -> Option<String> {
+        let f = self.tracker.foreground()?;
+        Some(self.rules.classify(&f.exe, f.title.as_deref()).category.to_string())
     }
 
     /// Відкрити меню (біля іконки або біля віджета) чи закрити, якщо відкрите.
@@ -1170,11 +1344,14 @@ impl App {
         unsafe {
             SetTimer(self.hwnd, TIMER_FLUSH, settings.flush_interval_sec * 1000, None);
         }
-        // Пауза й позиція віджета лишаються такими, як зараз у збирачі.
+        // Пауза й позиція віджета лишаються такими, як зараз у збирачі; рух кота — з файлу
+        // (його вибирають у кімнаті).
+        let cat_motion = settings.widget.cat_motion;
         let keep =
             (self.settings.paused, self.settings.paused_since_ms, self.settings.paused_until_ms, self.settings.widget.clone());
         self.settings = settings;
         (self.settings.paused, self.settings.paused_since_ms, self.settings.paused_until_ms, self.settings.widget) = keep;
+        self.settings.widget.cat_motion = cat_motion;
         self.sync_autostart();
         // Переоцінити поточне вікно: могли змінитися винятки чи правила.
         self.title_pending = Some(win::now_ms());
@@ -1261,6 +1438,9 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 TIMER_FULLSCREEN => {
                     with_app(|a| a.check_fullscreen());
                 }
+                TIMER_CAT => {
+                    with_app(|a| a.on_cat_timer());
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -1316,7 +1496,11 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_SETTINGCHANGE => {
             // Світла/темна тема панелі завдань: «ImmersiveColorSet». Перечитати дешево — без розбору рядка.
-            with_app(|a| a.on_theme_change());
+            // Тут же — «Ефекти анімації» Windows (SPI_SETCLIENTAREAANIMATION).
+            with_app(|a| {
+                a.on_theme_change();
+                a.on_system_settings();
+            });
         }
         WM_DESTROY => {
             PostQuitMessage(0);

@@ -90,3 +90,26 @@ pub fn light_taskbar() -> bool {
 pub fn loword(v: usize) -> u32 {
     (v & 0xFFFF) as u32
 }
+
+/// Економія заряду (Battery saver / Energy saver) увімкнена.
+pub fn power_saving() -> bool {
+    let mut st = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+    unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut st).is_ok() && st.SystemStatusFlag == 1 }
+}
+
+/// «Ефекти анімації» Windows (Параметри → Спеціальні можливості → Візуальні ефекти).
+pub fn animation_effects() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut on = windows::Win32::Foundation::BOOL(1);
+    unsafe {
+        let ok = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut _ as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        ok.is_err() || on.as_bool()
+    }
+}

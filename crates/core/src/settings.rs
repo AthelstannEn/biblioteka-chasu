@@ -11,12 +11,27 @@ pub struct WidgetSettings {
     /// Позиція лівого верхнього кута у фізичних пікселях віртуального екрана.
     pub x: Option<i32>,
     pub y: Option<i32>,
+    /// Рух кота у віджеті.
+    pub cat_motion: CatMotion,
 }
 
 impl Default for WidgetSettings {
     fn default() -> Self {
-        WidgetSettings { visible: true, collapsed: false, x: None, y: None }
+        WidgetSettings { visible: true, collapsed: false, x: None, y: None, cat_motion: CatMotion::Calm }
     }
+}
+
+/// Рух кота у віджеті (макет «Анімації кота»).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CatMotion {
+    /// Як спокійний, і ще перебирає лапами, поки ви друкуєте чи клацаєте.
+    Lively,
+    /// Дихання, кліпання, хвіст, засинання й пробудження, нагорода за фокус.
+    #[default]
+    Calm,
+    /// Без руху: лише поза за станом запису.
+    Still,
 }
 
 /// Вигляд кімнати (room.exe). Збирач ці поля лише зберігає.

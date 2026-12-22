@@ -4,6 +4,7 @@
 //! Чому не Direct2D: його програмний режим тягне d3d11, dxgi і WARP, а це
 //! ~10 МБ робочого набору лише щоб раз на хвилину оновити картинку 240×120.
 
+use crate::catmotion::{Frame, TAIL_DEG};
 use crate::svgpath::{self, Cmd};
 use std::mem::ManuallyDrop;
 use tiny_skia::{BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
@@ -166,18 +167,6 @@ impl Canvas {
         self.line(svg(d), hex, width, round_cap, ts);
     }
 
-    pub fn svg_fill_scaled(&mut self, d: &str, hex: u32, dx: f32, dy: f32, s: f32) {
-        let ts = self.at(dx, dy, s);
-        self.fill(svg(d), hex, ts);
-    }
-
-    /// Заливка з обведенням (як fill + stroke у SVG).
-    #[allow(clippy::too_many_arguments)]
-    pub fn svg_outlined(&mut self, d: &str, fill: u32, outline: u32, width: f32, dx: f32, dy: f32, s: f32) {
-        let ts = self.at(dx, dy, s);
-        self.fill_outlined(d, fill, outline, width, ts);
-    }
-
     /// Пікселі BGRA з перемноженою альфою — формат для UpdateLayeredWindow.
     pub fn bgra_premul(&self) -> Vec<u8> {
         let mut out = self.pm.data().to_vec();
@@ -236,46 +225,157 @@ pub const OUTLINE_PX: f32 = 1.6;
 /// Кіт у дизайні намальований у групі scale(.68).
 const CAT_SCALE: f32 = 0.68;
 
-/// Чорно-білий кіт на подушці з макетів v.0.2 (полотно 76×64 у точці dx, dy, масштаб s).
+/// Чорно-білий кіт на подушці (полотно 76×64 у точці dx, dy, масштаб s): сидить або спить.
 pub fn draw_cat(c: &mut Canvas, dx: f32, dy: f32, s: f32, awake: bool, theme: Theme) {
+    draw_cat_frame(c, dx, dy, s, if awake { Frame::Awake } else { Frame::Sleep(0) }, theme);
+}
+
+/// Перетворення `m` навколо точки (ox, oy) — як transform-origin у CSS.
+fn about(ox: f32, oy: f32, m: Transform) -> Transform {
+    Transform::from_translate(ox, oy).pre_concat(m).pre_translate(-ox, -oy)
+}
+
+/// Кадр кота на подушці за макетом «Анімації кота» (v.0.4). Геометрія й точки обертання —
+/// з макета: transform-box: fill-box і transform-origin кожної частини переведено в координати групи.
+pub fn draw_cat_frame(c: &mut Canvas, dx: f32, dy: f32, s: f32, f: Frame, theme: Theme) {
     let base = c.at(dx, dy, s);
     c.fill(ellipse(38.0, 50.0, 34.0, 13.0), 0x2F6F78, base);
     c.fill(ellipse(38.0, 47.0, 30.0, 10.0), 0x418C95, base);
-
     let t = base.pre_concat(Transform::from_row(CAT_SCALE, 0.0, 0.0, CAT_SCALE, 38.0, 46.0));
     let o = theme.outline();
     // Товщина контуру в одиницях групи: на 100% та на полотні 1:1 дає OUTLINE_PX.
     let ow = OUTLINE_PX / CAT_SCALE;
-    if awake {
-        let tail = "M20 2Q42 -2 36 -24";
-        c.line(svg(tail), o, 8.0 + 2.0 * ow, true, t);
-        c.line(svg(tail), FUR, 8.0, true, t);
-        c.line(svg("M37 -17Q37 -21 36 -24"), WHITE, 8.0, true, t);
-        c.fill_outlined("M-18 4Q-20 -30 -4 -38H6Q22 -28 20 4z", FUR, o, ow, t);
-        c.fill(svg("M-7 -33Q1 -29 9 -33Q12 -18 6 -9Q1 -5 -4 -9Q-10 -18 -7 -33z"), WHITE, t);
-        c.fill(ellipse(-7.0, 2.5, 7.0, 4.0), WHITE, t);
-        c.fill(ellipse(9.0, 2.5, 7.0, 4.0), WHITE, t);
-        c.fill_outlined("M-17 -48L-16 -66L-5 -57H7L18 -66L19 -48Q18 -32 1 -32Q-16 -32 -17 -48z", FUR, o, ow, t);
-        c.fill(svg("M-13 -57l-.5 -4.5l4 3.5zM15 -57l.5 -4.5l-4 3.5z"), NOSE, t);
-        c.fill(svg("M1 -56Q2.5 -47 4 -44Q11 -41 8 -36.5Q1 -32 -6 -36.5Q-9 -41 -2 -44Q-.5 -47 1 -56z"), WHITE, t);
-        c.fill(ellipse(-8.0, -48.0, 3.8, 4.5), EYES, t);
-        c.fill(ellipse(10.0, -48.0, 3.8, 4.5), EYES, t);
-        c.line(svg("M-8 -51v6M10 -51v6"), FUR, 2.0, false, t);
-        c.fill(svg("M-1 -42.5h4l-2 2.5z"), NOSE, t);
+    let pose = Pose::default();
+    match f {
+        // Дихання (cm-breath): до scale(1.03, 1.07) від низу по центру, три кроки.
+        Frame::Sleep(i) => {
+            let k = i as f32 / 3.0;
+            sleeping(c, t.pre_concat(about(0.0, 9.0, Transform::from_scale(1.0 + 0.03 * k, 1.0 + 0.07 * k))), o, ow)
+        }
+        // Засинання й пробудження (cm-a / cm-b): стискання від лінії лап.
+        Frame::FallAsleep(2) => sleeping(c, t.pre_concat(Transform::from_scale(1.0, 1.08)), o, ow),
+        Frame::FallAsleep(i) => {
+            sitting(c, t.pre_concat(Transform::from_scale(1.0, if i == 0 { 0.88 } else { 0.72 })), o, ow, pose)
+        }
+        Frame::WakeUp(0) => sitting(c, t.pre_concat(Transform::from_scale(1.0, 0.72)), o, ow, pose),
+        Frame::WakeUp(_) => sitting(c, t.pre_concat(Transform::from_scale(0.96, 1.08)), o, ow, pose),
+        Frame::Awake => sitting(c, t, o, ow, pose),
+        Frame::Blink(i) => sitting(c, t, o, ow, Pose { blink: if i == 1 { 0.45 } else { 0.1 }, ..pose }),
+        Frame::Ear => sitting(c, t, o, ow, Pose { ear: 16.0, ..pose }),
+        Frame::Tail(i) => sitting(c, t, o, ow, Pose { tail: TAIL_DEG[i as usize % TAIL_DEG.len()], ..pose }),
+        Frame::Paw(i) => sitting(c, t, o, ow, Pose { paw: Some(i), ..pose }),
+        Frame::Joy(i) => sitting(c, t.pre_translate(0.0, if i == 1 { -3.0 } else { 0.0 }), o, ow, Pose { joy: true, ..pose }),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pose {
+    /// Висота очей: 1 — розплющені.
+    blink: f32,
+    /// Кут вуха, градуси.
+    ear: f32,
+    tail: f32,
+    /// Яка лапа піднята.
+    paw: Option<u8>,
+    /// З книгою й радісними очима.
+    joy: bool,
+}
+
+impl Default for Pose {
+    fn default() -> Self {
+        Pose { blink: 1.0, ear: 0.0, tail: 0.0, paw: None, joy: false }
+    }
+}
+
+fn sleeping(c: &mut Canvas, t: Transform, o: u32, ow: f32) {
+    c.fill_outlined("M-34 -4Q-36 -32 0 -33Q36 -32 35 -6Q30 8 0 8Q-30 8 -34 -4z", FUR, o, ow, t);
+    let tail = "M30 -8Q38 10 8 9Q-10 9 -14 2";
+    c.line(svg(tail), o, 9.0 + 2.0 * ow, true, t);
+    c.line(svg(tail), FUR, 9.0, true, t);
+    c.line(svg("M0 8.5Q-10 7.5 -14 2"), WHITE, 9.0, true, t);
+    c.fill_outlined("M-33 -22L-31 -34L-21 -27L-13 -34L-9 -21Q-7 -4 -21 -3Q-36 -4 -33 -22z", FUR, o, ow, t);
+    c.fill(
+        svg("M-21.5 -25Q-20.5 -17 -18.5 -14Q-12.5 -12 -14 -7.5Q-21 -2.5 -28 -7.5Q-30.5 -12 -24.5 -14Q-22.5 -17 -21.5 -25z"),
+        WHITE,
+        t,
+    );
+    c.line(svg("M-30.5 -16q2.5 3 5.5 0M-18 -16q2.5 3 5.5 0"), WHITE, 2.0, true, t);
+    c.fill(svg("M-23 -11h3.5l-1.75 2.2z"), NOSE, t);
+}
+
+fn sitting(c: &mut Canvas, t: Transform, o: u32, ow: f32, p: Pose) {
+    // Хвіст (cm-tail): обертання навколо основи, 10 % / 95 % рамки контуру.
+    let tt = t.pre_concat(Transform::from_rotate_at(p.tail, 21.7, 0.7));
+    let tail = "M20 2Q42 -2 36 -24";
+    c.line(svg(tail), o, 8.0 + 2.0 * ow, true, tt);
+    c.line(svg(tail), FUR, 8.0, true, tt);
+    c.line(svg("M37 -17Q37 -21 36 -24"), WHITE, 8.0, true, tt);
+    c.fill_outlined("M-18 4Q-20 -30 -4 -38H6Q22 -28 20 4z", FUR, o, ow, t);
+    c.fill(svg("M-7 -33Q1 -29 9 -33Q12 -18 6 -9Q1 -5 -4 -9Q-10 -18 -7 -33z"), WHITE, t);
+    if p.joy {
+        c.fill(svg("M-12 -14h26v13h-26z"), 0xE8AE35, t);
+        c.line(svg("M-12 -14h26v13h-26z"), 0x7A5310, 1.5, false, t);
+        c.fill(svg("M-12 -14h26v3h-26z"), 0xF3E6C6, t);
+        c.line(svg("M-7 -6h16"), 0x7A5310, 2.0, false, t);
+    }
+    // Лапи (cm-p1 / cm-p2): по черзі на 4 вгору.
+    let up = |i: u8| if p.paw == Some(i) { -4.0 } else { 0.0 };
+    c.fill(ellipse(-7.0, 2.5 + up(0), 7.0, 4.0), WHITE, t);
+    c.fill(ellipse(9.0, 2.5 + up(1), 7.0, 4.0), WHITE, t);
+    // Праве вухо окремо, щоб смикалося (cm-ear: 16° навколо основи).
+    let te = t.pre_concat(Transform::from_rotate_at(p.ear, 8.6, -50.7));
+    c.fill_outlined("M6 -54L18 -66L19 -49z", FUR, o, ow, te);
+    c.fill(svg("M12 -57l3.5 -4.5l.5 5z"), NOSE, te);
+    c.fill_outlined("M-17 -48L-16 -66L-5 -57H7Q17 -56 19 -48Q18 -32 1 -32Q-16 -32 -17 -48z", FUR, o, ow, t);
+    c.fill(svg("M9 -55L17 -57L17.5 -50z"), FUR, t);
+    c.fill(svg("M-13 -57l-.5 -4.5l4 3.5z"), NOSE, t);
+    c.fill(svg("M1 -56Q2.5 -47 4 -44Q11 -41 8 -36.5Q1 -32 -6 -36.5Q-9 -41 -2 -44Q-.5 -47 1 -56z"), WHITE, t);
+    if p.joy {
+        c.line(svg("M-12 -47q4 -5 8 0M6 -47q4 -5 8 0"), WHITE, 2.2, true, t);
     } else {
-        c.fill_outlined("M-34 -4Q-36 -32 0 -33Q36 -32 35 -6Q30 8 0 8Q-30 8 -34 -4z", FUR, o, ow, t);
-        let tail = "M30 -8Q38 10 8 9Q-10 9 -14 2";
-        c.line(svg(tail), o, 9.0 + 2.0 * ow, true, t);
-        c.line(svg(tail), FUR, 9.0, true, t);
-        c.line(svg("M0 8.5Q-10 7.5 -14 2"), WHITE, 9.0, true, t);
-        c.fill_outlined("M-33 -22L-31 -34L-21 -27L-13 -34L-9 -21Q-7 -4 -21 -3Q-36 -4 -33 -22z", FUR, o, ow, t);
-        c.fill(
-            svg("M-21.5 -25Q-20.5 -17 -18.5 -14Q-12.5 -12 -14 -7.5Q-21 -2.5 -28 -7.5Q-30.5 -12 -24.5 -14Q-22.5 -17 -21.5 -25z"),
-            WHITE,
-            t,
-        );
-        c.line(svg("M-30.5 -16q2.5 3 5.5 0M-18 -16q2.5 3 5.5 0"), WHITE, 2.0, true, t);
-        c.fill(svg("M-23 -11h3.5l-1.75 2.2z"), NOSE, t);
+        // Кліпання (cm-blink): очі стискаються по вертикалі навколо свого центру.
+        let ty = t.pre_concat(about(1.0, -48.0, Transform::from_scale(1.0, p.blink)));
+        c.fill(ellipse(-8.0, -48.0, 3.8, 4.5), EYES, ty);
+        c.fill(ellipse(10.0, -48.0, 3.8, 4.5), EYES, ty);
+        c.line(svg("M-8 -51v6M10 -51v6"), FUR, 2.0, false, ty);
+    }
+    c.fill(svg("M-1 -42.5h4l-2 2.5z"), NOSE, t);
+}
+
+/// Голова кота для згорнутого віджета (сітка 24, показ 28×28 у точці cx, cy).
+/// Хвоста й лап тут немає: хвіст — нахил голови (cm-tilt), лапи — кивок (cm-nod).
+pub fn draw_cat_head(c: &mut Canvas, cx: f32, cy: f32, f: Frame, theme: Theme) {
+    let k = 28.0 / 24.0;
+    let base = c.at(cx, cy, k);
+    let tilt = [5.0, 10.0, 10.0, 10.0, 10.0, 10.0, 5.0];
+    let m = match f {
+        Frame::Tail(i) => Transform::from_rotate_at(tilt[i as usize % tilt.len()], 12.0, 17.6),
+        Frame::Paw(0) => Transform::from_translate(0.0, 1.0),
+        Frame::Joy(1) => Transform::from_translate(0.0, -3.0),
+        Frame::FallAsleep(0) => about(12.0, 21.0, Transform::from_scale(1.0, 0.88)),
+        Frame::FallAsleep(1) | Frame::WakeUp(0) => about(12.0, 21.0, Transform::from_scale(1.0, 0.72)),
+        Frame::FallAsleep(_) => about(12.0, 21.0, Transform::from_scale(1.0, 1.08)),
+        Frame::WakeUp(_) => about(12.0, 21.0, Transform::from_scale(0.96, 1.08)),
+        _ => Transform::identity(),
+    };
+    let t = base.pre_concat(m);
+    c.fill_outlined("M3 4l6 4h6l6-4v10a7 7 0 0 1-7 7h-4a7 7 0 0 1-7-7z", FUR, theme.outline(), 1.3, t);
+    c.fill(svg("M12 8.5Q12.7 13 13.6 14.5Q18 16 16.3 18.6Q12 21.3 7.7 18.6Q6 16 10.4 14.5Q11.3 13 12 8.5z"), WHITE, t);
+    c.fill(svg("M10.8 15.5h2.4l-1.2 1.5z"), NOSE, t);
+    match f {
+        Frame::Sleep(_) | Frame::FallAsleep(2) => c.line(svg("M5.5 12q1.7 1.9 3.6 0M14.9 12q1.7 1.9 3.6 0"), WHITE, 1.6, true, t),
+        Frame::Joy(_) => c.line(svg("M5.5 13q1.7 -2.5 3.6 0M14.9 13q1.7 -2.5 3.6 0"), WHITE, 1.6, true, t),
+        _ => {
+            let blink = match f {
+                Frame::Blink(1) => 0.45,
+                Frame::Blink(_) => 0.1,
+                _ => 1.0,
+            };
+            let ty = t.pre_concat(about(12.0, 12.3, Transform::from_scale(1.0, blink)));
+            c.fill(ellipse(7.3, 12.3, 2.0, 2.6), EYES, ty);
+            c.fill(ellipse(16.7, 12.3, 2.0, 2.6), EYES, ty);
+            c.line(svg("M7.3 10.3v4M16.7 10.3v4"), FUR, 1.3, false, ty);
+        }
     }
 }
 
@@ -595,16 +695,149 @@ pub fn present_layered(hwnd: windows::Win32::Foundation::HWND, c: &Canvas, x: i3
     }
 }
 
+/// Постійна поверхня шарованого вікна: DIB, що живе між кадрами. Повне оновлення —
+/// UpdateLayeredWindow; кадр кота — лише його прямокутник (UpdateLayeredWindowIndirect з
+/// prcDirty), без перемальовування решти віджета й без нових об'єктів GDI.
+pub struct LayeredSurface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl LayeredSurface {
+    pub fn new(w: i32, h: i32) -> Result<LayeredSurface> {
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(screen);
+            ReleaseDC(None, screen);
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = match CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
+            let old = SelectObject(dc, bmp);
+            Ok(LayeredSurface { dc, bmp, old, bits: bits as *mut u8, w, h })
+        }
+    }
+
+    /// Пікселі BGRA з перемноженою альфою, рядок за рядком згори.
+    pub fn pixels(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) }
+    }
+
+    fn blend() -> BLENDFUNCTION {
+        BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 }
+    }
+
+    /// Усе вікно: розмір і позиція разом із пікселями.
+    pub fn present(&self, hwnd: windows::Win32::Foundation::HWND, x: i32, y: i32) -> Result<()> {
+        use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+        use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&POINT { x, y }),
+                Some(&SIZE { cx: self.w, cy: self.h }),
+                self.dc,
+                Some(&POINT { x: 0, y: 0 }),
+                COLORREF(0),
+                Some(&Self::blend()),
+                ULW_ALPHA,
+            )
+        }
+    }
+
+    /// Лише прямокутник (x, y, w, h): DWM оновлює тільки його.
+    pub fn present_dirty(&self, hwnd: windows::Win32::Foundation::HWND, r: (i32, i32, i32, i32)) -> Result<()> {
+        use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+        use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindowIndirect, ULW_ALPHA, UPDATELAYEREDWINDOWINFO};
+        let size = SIZE { cx: self.w, cy: self.h };
+        let src = POINT { x: 0, y: 0 };
+        let blend = Self::blend();
+        let dirty = RECT { left: r.0, top: r.1, right: r.0 + r.2, bottom: r.1 + r.3 };
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: HDC::default(),
+            pptDst: std::ptr::null(),
+            psize: &size,
+            hdcSrc: self.dc,
+            pptSrc: &src,
+            crKey: COLORREF(0),
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: &dirty,
+        };
+        unsafe { UpdateLayeredWindowIndirect(hwnd, &info).ok() }
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Скопіювати прямокутник (x, y, w, h) з `src` (рядок `src_w` пікселів) у суцільний буфер.
+pub fn copy_rect(src: &[u8], src_w: i32, r: (i32, i32, i32, i32), out: &mut Vec<u8>) {
+    out.clear();
+    for row in r.1..r.1 + r.3 {
+        let a = ((row * src_w + r.0) * 4) as usize;
+        out.extend_from_slice(&src[a..a + (r.2 * 4) as usize]);
+    }
+}
+
+/// Один піксель: кадр (BGRA з перемноженою альфою) поверх того, що під ним:
+/// результат = кадр + під ним × (1 − альфа кадру).
+#[inline]
+pub fn blend_px(d: &mut [u8], under: &[u8], s: &[u8]) {
+    let sa = s[3] as u32;
+    if sa == 255 {
+        d.copy_from_slice(s);
+    } else if sa == 0 {
+        d.copy_from_slice(under);
+    } else {
+        for k in 0..4 {
+            d[k] = (s[k] as u32 + (under[k] as u32 * (255 - sa) + 127) / 255) as u8;
+        }
+    }
+}
+
 /// Зберегти полотно у 32-бітний BMP (для перевірки малювання).
 pub fn save_bmp(c: &Canvas, path: &std::path::Path) -> std::io::Result<()> {
-    let (w, h) = (c.pm.width(), c.pm.height());
-    let px = c.bgra_straight();
+    save_bgra_bmp(&c.bgra_straight(), c.pm.width() as i32, c.pm.height() as i32, path)
+}
+
+/// Зберегти пікселі BGRA (непрозоре тло) у 32-бітний BMP.
+pub fn save_bgra_bmp(px: &[u8], w: i32, h: i32, path: &std::path::Path) -> std::io::Result<()> {
     let mut out = Vec::with_capacity(54 + px.len());
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&(54 + px.len() as u32).to_le_bytes());
     out.extend_from_slice(&[0, 0, 0, 0]);
     out.extend_from_slice(&54u32.to_le_bytes());
-    for v in [40u32, w, (-(h as i32)) as u32] {
+    for v in [40u32, w as u32, (-h) as u32] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&1u16.to_le_bytes());
@@ -612,6 +845,6 @@ pub fn save_bmp(c: &Canvas, path: &std::path::Path) -> std::io::Result<()> {
     for _ in 0..6 {
         out.extend_from_slice(&0u32.to_le_bytes());
     }
-    out.extend_from_slice(&px);
+    out.extend_from_slice(px);
     std::fs::write(path, out)
 }

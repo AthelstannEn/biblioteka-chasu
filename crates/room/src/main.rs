@@ -15,7 +15,7 @@ mod save;
 
 use chas_core::db::Db;
 use chas_core::rules::Rules;
-use chas_core::settings::{RoomSettings, Settings};
+use chas_core::settings::{CatMotion, RoomSettings, Settings};
 use chas_core::time::{format_iso, local_day, parse_date, weekday};
 use paths::Paths;
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,8 @@ struct Status {
     retention_days: u32,
     autostart: bool,
     room: RoomSettings,
+    /// Рух кота у віджеті: lively, calm, still.
+    cat_motion: CatMotion,
     db_bytes: u64,
     tz_min: i32,
     now_ms: i64,
@@ -112,13 +114,14 @@ async fn status() -> Status {
         retention_days: s.retention_days,
         autostart: s.autostart,
         room: s.room,
+        cat_motion: s.widget.cat_motion,
         db_bytes: data::db_size(&paths.db),
         tz_min: tz_offset_min(),
         now_ms: now_ms(),
     }
 }
 
-/// Що кімната може змінити в settings.json. Пауза й віджет — справа збирача.
+/// Що кімната може змінити в settings.json. Пауза й положення віджета — справа збирача.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SettingsPatch {
@@ -128,6 +131,7 @@ struct SettingsPatch {
     retention_days: Option<u32>,
     autostart: Option<bool>,
     room: Option<RoomSettings>,
+    cat_motion: Option<CatMotion>,
 }
 
 #[tauri::command]
@@ -157,6 +161,9 @@ async fn save_settings(patch: SettingsPatch) -> Result<(), String> {
             v.mood = "evening".into();
         }
         s.room = v;
+    }
+    if let Some(v) = patch.cat_motion {
+        s.widget.cat_motion = v;
     }
     s.sanitized().save(&paths.settings).map_err(|e| e.to_string())?;
     let _ = ipc::send("reload");

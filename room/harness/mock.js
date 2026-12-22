@@ -48,6 +48,7 @@
       window.__calls.push([cmd, args]);
       if (handlers[cmd]) return Promise.resolve(structuredClone(handlers[cmd](args)));
       if (cmd === 'save_rules') { fx.rules = args.rules; return Promise.resolve(); }
+      if (cmd === 'save_settings' && args.patch.cat_motion) { fx.status.cat_motion = args.patch.cat_motion; return Promise.resolve(); }
       return Promise.resolve();
     },
     transformCallback: () => 0,

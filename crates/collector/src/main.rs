@@ -3,6 +3,7 @@
 
 mod app;
 mod autostart;
+mod catmotion;
 mod limits;
 mod log;
 mod menu;

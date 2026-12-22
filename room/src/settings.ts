@@ -1,6 +1,6 @@
 // Налаштування: правила полиць, винятки, приватність, вигляд, дані.
 
-import { api, type Rules, type SettingsPatch, type Status } from './api';
+import { api, type CatMotion, type Rules, type SettingsPatch, type Status } from './api';
 import { bytes } from './fmt';
 import { color, html, raw, type Raw } from './h';
 import { iconPath } from './icons';
@@ -68,6 +68,12 @@ ${sw('count_keys', st.count_keys, 'Рахувати натискання кла�
 <section class="panel"><h2>Вигляд</h2>
 ${sw('room.motion', st.room.motion, 'Анімації', 'Полум’я, кіт і бібліотекар рухаються')}
 ${sw('room.auto_mood', st.room.auto_mood, 'Вечір і день за часом доби', 'Кімната темнішає після 18:00')}
+<div style="font-weight:800;margin-top:6px">Рух кота у віджеті</div>
+<div class="muted" style="font-weight:600;margin:2px 0 8px">${catHint(st.cat_motion ?? 'calm')}</div>
+<div style="display:flex;gap:8px;padding-bottom:4px" role="group" aria-label="Рух кота у віджеті">${CAT_MOTIONS.map(([v, label]) => {
+      const on = (st.cat_motion ?? 'calm') === v;
+      return html`<button class="btn sm k" type="button" data-act="cat-motion" data-v="${v}" aria-pressed="${on}" style="${on ? 'border-color:var(--accent)' : ''}">${label}</button>`;
+    })}</div>
 ${st.room.auto_mood ? '' : html`<div style="display:flex;gap:8px;padding-bottom:4px"><button class="btn sm k" type="button" data-act="mood" data-mood="evening" aria-pressed="${st.room.mood !== 'day'}" style="${st.room.mood !== 'day' ? 'border-color:var(--accent)' : ''}">Вечір</button><button class="btn sm k" type="button" data-act="mood" data-mood="day" aria-pressed="${st.room.mood === 'day'}" style="${st.room.mood === 'day' ? 'border-color:var(--accent)' : ''}">День</button></div>`}</section>
 <section class="panel"><h2>Дані</h2><div class="muted" style="font-weight:600">Зберігаються на цьому комп’ютері, займають ${bytes(st.db_bytes)}. Нікуди не надсилаються. Версія ${st.version}.</div>
 ${sw('autostart', st.autostart, 'Запускати разом з Windows', 'Збирач стартує після входу в систему')}
@@ -79,6 +85,14 @@ ${ui.askDelete
       : html`<div style="margin-top:14px;display:flex;gap:10px"><button class="btn k" type="button" data-act="csv" data-scope="all" title="Усі записи в таблицю CSV (Excel, Google Таблиці)">Експорт CSV</button><button class="btn danger k" type="button" data-act="del-ask">Видалити записи</button></div>`}
 </section>
 </div></div>`;
+}
+
+const CAT_MOTIONS: [CatMotion, string][] = [['lively', 'Жвавий'], ['calm', 'Спокійний'], ['still', 'Без руху']];
+
+function catHint(v: CatMotion): string {
+  if (v === 'lively') return 'Кліпає, махає хвостом і перебирає лапами, поки ви працюєте';
+  if (v === 'still') return 'Лише поза: сидить, коли запис іде, спить, коли ні';
+  return 'Дихає, кліпає, зрідка махає хвостом';
 }
 
 async function patchSettings(ctx: Ctx, p: SettingsPatch) {
@@ -107,6 +121,9 @@ export const settingsActions: Record<string, (ctx: Ctx, el: HTMLElement) => Prom
     } else {
       await patchSettings(ctx, { [key]: on } as SettingsPatch);
     }
+  },
+  'cat-motion': async (ctx, el) => {
+    await patchSettings(ctx, { cat_motion: el.dataset.v as CatMotion });
   },
   mood: async (ctx, el) => {
     if (!ctx.st) return;

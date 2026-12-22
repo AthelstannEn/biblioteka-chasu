@@ -4,7 +4,9 @@
 //! панелі завдань (WS_EX_TOOLWINDOW). Перетягується за будь-яке місце, прилипає до країв
 //! робочої області, ховається, коли на його моніторі відкрито повноекранну програму.
 
-use crate::paint::{self, Canvas, Fonts, TextStyle, Theme};
+use crate::catmotion::Frame;
+use crate::paint::{self, Canvas, Fonts, LayeredSurface, TextStyle, Theme};
+use chas_core::settings::CatMotion;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -88,6 +90,176 @@ pub struct Widget {
     pub clear_checks: u8,
     drag: Option<Drag>,
     last: Option<(View, u32, Form, Hot)>,
+    /// Віджет без кота в постійному DIB; кіт накладається з атласу.
+    surface: Option<LayeredSurface>,
+    /// Пікселі ділянки кота без кота: під кожен новий кадр.
+    under: Vec<u8>,
+    atlas: Option<Atlas>,
+    cat: Frame,
+    mode: CatMotion,
+}
+
+/// Прямокутник у пікселях: x, y, ширина, висота.
+type Rect = (i32, i32, i32, i32);
+
+/// Готові кадри кота одним атласом: малюються один раз (для вигляду, масштабу екрана й
+/// режиму руху), далі кожен кадр — лише копія пікселів. Під час руху вектори не малюються.
+///
+/// Повністю зберігаються лише базові пози (сидить, спить). Решта кадрів — прямокутник,
+/// у якому вони відрізняються від найближчої бази: кліпання — самі очі, хвіст — хвіст.
+/// Так атлас у кілька разів менший, а при зміні кадру оновлюється лише ця ділянка.
+struct Atlas {
+    form: Form,
+    dpi: u32,
+    mode: CatMotion,
+    /// Ділянка кота у вікні, px.
+    rect: Rect,
+    frames: Vec<Frame>,
+    /// Для кожного кадру — номер запису в `entries`; однакові кадри мають один запис.
+    slot: Vec<usize>,
+    entries: Vec<Entry>,
+    px: Vec<u8>,
+}
+
+struct Entry {
+    /// Запис повного кадру, з якого береться все поза `r`; для повного кадру — він сам.
+    base: usize,
+    /// Збережена ділянка відносно `Atlas::rect`.
+    r: Rect,
+    /// Де в `px` починаються її пікселі (BGRA з перемноженою альфою, рядок за рядком).
+    off: usize,
+}
+
+/// Ділянка кота в координатах дизайну: з запасом на хвіст, вухо й підскок, але не заходить
+/// на час праворуч і рядок стану знизу.
+fn cat_area(form: Form) -> (f32, f32, f32, f32) {
+    match form {
+        Form::Full => (6.0, 2.0, 92.0, 80.0),
+        Form::Pill => (5.0, 1.0, 43.0, 39.0),
+    }
+}
+
+/// Найменший прямокутник, де два кадри різняться (None — однакові).
+fn diff_box(a: &[u8], b: &[u8], w: i32, h: i32) -> Option<Rect> {
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, -1, -1);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if a[i..i + 4] != b[i..i + 4] {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    (x1 >= 0).then_some((x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+}
+
+/// Охопний прямокутник двох.
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
+    let (x1, y1) = ((a.0 + a.2).max(b.0 + b.2), (a.1 + a.3).max(b.1 + b.3));
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+impl Atlas {
+    fn build(form: Form, dpi: u32, mode: CatMotion) -> Option<Atlas> {
+        let s = dpi as f32 / 96.0;
+        let (l, t, r, b) = cat_area(form);
+        let rect = ((l * s).floor() as i32, (t * s).floor() as i32, ((r - l) * s).ceil() as i32, ((b - t) * s).ceil() as i32);
+        let (w, h) = (rect.2, rect.3);
+        let frames = Frame::all(mode);
+        let mut imgs: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+        let mut slot = Vec::with_capacity(frames.len());
+        let mut entries: Vec<Entry> = Vec::new();
+        // Повні записи: (номер запису, номер кадру в imgs).
+        let mut full: Vec<(usize, usize)> = Vec::new();
+        let mut px: Vec<u8> = Vec::new();
+        for &f in &frames {
+            let mut c = Canvas::new(w as u32, h as u32, s)?;
+            c.ts = tiny_skia::Transform::from_row(s, 0.0, 0.0, s, -rect.0 as f32, -rect.1 as f32);
+            draw_cat_into(&mut c, form, f);
+            let img = c.bgra_premul();
+            if let Some(j) = imgs.iter().position(|p| *p == img) {
+                slot.push(slot[j]);
+                imgs.push(img);
+                continue;
+            }
+            // Найближча база: найменша ділянка відмінностей.
+            let best =
+                full.iter().filter_map(|&(e, k)| diff_box(&img, &imgs[k], w, h).map(|r| (e, r))).min_by_key(|(_, r)| r.2 * r.3);
+            let off = px.len();
+            let e = entries.len();
+            match best {
+                // Більше половини ділянки змінилося — зберегти кадр повністю, він стане базою.
+                Some((base, r)) if r.2 * r.3 * 2 <= w * h => {
+                    for y in r.1..r.1 + r.3 {
+                        let i = ((y * w + r.0) * 4) as usize;
+                        px.extend_from_slice(&img[i..i + (r.2 * 4) as usize]);
+                    }
+                    entries.push(Entry { base, r, off });
+                }
+                _ => {
+                    px.extend_from_slice(&img);
+                    entries.push(Entry { base: e, r: (0, 0, w, h), off });
+                    full.push((e, imgs.len()));
+                }
+            }
+            slot.push(e);
+            imgs.push(img);
+        }
+        px.shrink_to_fit();
+        Some(Atlas { form, dpi, mode, rect, frames, slot, entries, px })
+    }
+
+    /// Запис кадру. Кадра немає в атласі (режим щойно змінився) — базова поза.
+    fn entry(&self, f: Frame) -> usize {
+        let i = self.frames.iter().position(|&x| x == f).unwrap_or(if matches!(f, Frame::Sleep(_)) { 1 } else { 0 });
+        self.slot[i]
+    }
+
+    /// Піксель кадру (відносно `rect`).
+    fn px_at(&self, e: usize, x: i32, y: i32) -> &[u8] {
+        let en = &self.entries[e];
+        let (rx, ry, rw, rh) = en.r;
+        if x >= rx && x < rx + rw && y >= ry && y < ry + rh {
+            let i = en.off + (((y - ry) * rw + (x - rx)) * 4) as usize;
+            &self.px[i..i + 4]
+        } else {
+            self.px_at(en.base, x, y)
+        }
+    }
+
+    /// Що перемалювати при зміні кадру `a` на `b` (відносно `rect`).
+    fn dirty(&self, a: usize, b: usize) -> Rect {
+        let (ea, eb) = (&self.entries[a], &self.entries[b]);
+        if ea.base == eb.base {
+            union(ea.r, eb.r)
+        } else {
+            (0, 0, self.rect.2, self.rect.3)
+        }
+    }
+
+    /// Накласти кадр `e` на ділянку `r` (відносно ділянки кота з лівим верхнім кутом `org` у `dst`):
+    /// під ним — `under` (уся ділянка кота без кота).
+    fn blit(&self, dst: &mut [u8], dst_w: i32, org: (i32, i32), under: &[u8], e: usize, r: Rect) {
+        for y in r.1..r.1 + r.3 {
+            for x in r.0..r.0 + r.2 {
+                let u = ((y * self.rect.2 + x) * 4) as usize;
+                let d = (((org.1 + y) * dst_w + org.0 + x) * 4) as usize;
+                paint::blend_px(&mut dst[d..d + 4], &under[u..u + 4], self.px_at(e, x, y));
+            }
+        }
+    }
+}
+
+/// Кіт у вигляді віджета: на подушці в повному, голова в згорнутому.
+fn draw_cat_into(c: &mut Canvas, form: Form, f: Frame) {
+    match form {
+        Form::Full => paint::draw_cat_frame(c, 12.0, 10.0, 1.0, f, Theme::Evening),
+        Form::Pill => paint::draw_cat_head(c, 10.0, 6.0, f, Theme::Evening),
+    }
 }
 
 pub const CLASS: windows::core::PCWSTR = w!("BibliotekaChasuWidget");
@@ -158,7 +330,20 @@ impl Widget {
                 hinst,
                 None,
             )?;
-            let wdg = Widget { hwnd, form, hot: Hot::None, covered: false, clear_checks: 0, drag: None, last: None };
+            let wdg = Widget {
+                hwnd,
+                form,
+                hot: Hot::None,
+                covered: false,
+                clear_checks: 0,
+                drag: None,
+                last: None,
+                surface: None,
+                under: Vec::new(),
+                atlas: None,
+                cat: Frame::Awake,
+                mode: CatMotion::Calm,
+            };
             let (x, y) = wdg.valid_position(pos);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             Ok(wdg)
@@ -347,7 +532,7 @@ impl Widget {
         self.last = None;
     }
 
-    /// Перемалювати, лише якщо щось змінилося.
+    /// Перемалювати, лише якщо щось змінилося (крім кота: його міняє set_cat).
     pub fn render(&mut self, fonts: &mut Fonts, view: &View) -> Result<()> {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
         let key = (view.clone(), dpi, self.form, self.hot);
@@ -361,9 +546,56 @@ impl Widget {
         };
         let Some(c) = c else { return Ok(()) };
         let (x, y) = self.position();
-        paint::present_layered(self.hwnd, &c, x, y)?;
+        if !self.atlas.as_ref().is_some_and(|a| a.form == self.form && a.dpi == dpi && a.mode == self.mode) {
+            self.atlas = Atlas::build(self.form, dpi, self.mode);
+        }
+        let (w, h) = (c.pm.width() as i32, c.pm.height() as i32);
+        if !self.surface.as_ref().is_some_and(|sf| sf.w == w && sf.h == h) {
+            self.surface = None;
+            self.surface = Some(LayeredSurface::new(w, h)?);
+        }
+        let Some(sf) = self.surface.as_mut() else { return Ok(()) };
+        let px = c.bgra_premul();
+        sf.pixels().copy_from_slice(&px);
+        if let Some(a) = self.atlas.as_ref() {
+            paint::copy_rect(&px, w, a.rect, &mut self.under);
+            a.blit(sf.pixels(), w, (a.rect.0, a.rect.1), &self.under, a.entry(self.cat), (0, 0, a.rect.2, a.rect.3));
+        }
+        sf.present(self.hwnd, x, y)?;
         self.last = Some(key);
         Ok(())
+    }
+
+    pub fn cat_frame(&self) -> Frame {
+        self.cat
+    }
+
+    /// Показати кадр кота: перемальовується лише його ділянка і лише коли кадр інший.
+    pub fn set_cat(&mut self, f: Frame) -> Result<()> {
+        if f == self.cat {
+            return Ok(());
+        }
+        let old = self.cat;
+        self.cat = f;
+        let shown = self.last.is_some() && self.is_visible();
+        let (Some(sf), Some(a)) = (self.surface.as_mut(), self.atlas.as_ref()) else { return Ok(()) };
+        let (eo, en) = (a.entry(old), a.entry(f));
+        // Невидимий віджет не малюється; однакові пікселі (вухо в згорнутому) — теж.
+        if !shown || eo == en {
+            return Ok(());
+        }
+        let r = a.dirty(eo, en);
+        let w = sf.w;
+        a.blit(sf.pixels(), w, (a.rect.0, a.rect.1), &self.under, en, r);
+        sf.present_dirty(self.hwnd, (a.rect.0 + r.0, a.rect.1 + r.1, r.2, r.3))
+    }
+
+    /// Режим руху змінився: атлас із потрібним набором кадрів — під час наступного малювання.
+    pub fn set_cat_mode(&mut self, mode: CatMotion) {
+        if mode != self.mode {
+            self.mode = mode;
+            self.last = None;
+        }
     }
 }
 
@@ -407,7 +639,7 @@ pub fn draw(fonts: &mut Fonts, view: &View, hot: Hot, s: f32) -> Result<Option<C
 
     // Розміщення — як у макеті «Міні-віджет» (flex, padding 10/12, gap 8).
     c.round_rect(0.0, 0.0, W, H, 14.0, BG);
-    paint::draw_cat(&mut c, 12.0, 10.0, 1.0, view.awake, Theme::Evening);
+    // Кіт — окремо, з атласу кадрів (Widget::render і set_cat).
 
     let time = TextStyle { family: "Podkova", weight: 700, size: 32.0, line_height: 32.0, color: TEXT };
     let small = TextStyle { family: "Nunito", weight: 700, size: 12.0, line_height: 16.2, color: 0xB9C6C2 };
@@ -453,26 +685,7 @@ pub fn draw_pill(fonts: &mut Fonts, view: &View, hover: bool, s: f32) -> Result<
     let Some(mut c) = Canvas::new((PW * s).round() as u32, (PH * s).round() as u32, s) else { return Ok(None) };
     c.round_rect(0.0, 0.0, PW, PH, 12.0, if hover { 0x1B2F38 } else { BG });
 
-    // Кіт 28×28 (сітка 24) з відступом 10 зліва, по центру висоти.
-    let k = 28.0 / 24.0;
-    let (cx, cy) = (10.0, 6.0);
-    c.svg_outlined("M3 4l6 4h6l6-4v10a7 7 0 0 1-7 7h-4a7 7 0 0 1-7-7z", 0x231F28, 0xD5DEDA, 1.3, cx, cy, k);
-    c.svg_fill_scaled(
-        "M12 8.5Q12.7 13 13.6 14.5Q18 16 16.3 18.6Q12 21.3 7.7 18.6Q6 16 10.4 14.5Q11.3 13 12 8.5z",
-        0xF8F4EA,
-        cx,
-        cy,
-        k,
-    );
-    c.svg_fill_scaled("M10.8 15.5h2.4l-1.2 1.5z", 0xE58F86, cx, cy, k);
-    if view.awake {
-        let ts = c.ts.pre_concat(tiny_skia::Transform::from_row(k, 0.0, 0.0, k, cx, cy));
-        c.fill(paint::ellipse(7.3, 12.3, 2.0, 2.6), 0xFFD36B, ts);
-        c.fill(paint::ellipse(16.7, 12.3, 2.0, 2.6), 0xFFD36B, ts);
-        c.svg_line_scaled("M7.3 10.3v4M16.7 10.3v4", 0x231F28, 1.3, false, cx, cy, k);
-    } else {
-        c.svg_line_scaled("M5.5 12q1.7 1.9 3.6 0M14.9 12q1.7 1.9 3.6 0", 0xF8F4EA, 1.6, true, cx, cy, k);
-    }
+    // Кіт 28×28 (сітка 24) з відступом 10 зліва — окремо, з атласу кадрів.
 
     // Час: Podkova 700 23, від x = 10 + 28 + 9.
     let time = TextStyle { family: "Podkova", weight: 700, size: 23.0, line_height: 23.0, color: TEXT };
@@ -514,14 +727,36 @@ pub fn preview(dir: &std::path::Path) -> Result<()> {
     for scale in [1.0f32, 1.5] {
         let pct = (scale * 100.0) as i32;
         for (name, v) in &states {
-            if let Some(c) = draw(&mut fonts, v, Hot::None, scale)? {
+            let pose = if v.awake { Frame::Awake } else { Frame::Sleep(0) };
+            if let Some(mut c) = draw(&mut fonts, v, Hot::None, scale)? {
+                draw_cat_into(&mut c, Form::Full, pose);
                 let _ = paint::save_bmp(&c, &dir.join(format!("widget-{name}-{pct}.bmp")));
             }
-            if let Some(c) = draw_pill(&mut fonts, v, false, scale)? {
+            if let Some(mut c) = draw_pill(&mut fonts, v, false, scale)? {
+                draw_cat_into(&mut c, Form::Pill, pose);
                 let _ = paint::save_bmp(&c, &dir.join(format!("pill-{name}-{pct}.bmp")));
             }
         }
-        if let Some(c) = draw(&mut fonts, &states[0].1, Hot::Collapse, scale)? {
+        // Аркуш кадрів атласу: обидва вигляди, усі кадри «Жвавого» режиму.
+        for form in [Form::Full, Form::Pill] {
+            if let Some(a) = Atlas::build(form, (96.0 * scale) as u32, CatMotion::Lively) {
+                let (fw, fh) = (a.rect.2, a.rect.3);
+                let n = a.frames.len() as i32;
+                if let Some(mut sheet) = Canvas::new((fw * n) as u32, fh as u32, 1.0) {
+                    sheet.round_rect(0.0, 0.0, (fw * n) as f32, fh as f32, 0.0, BG);
+                    let mut px = sheet.bgra_premul();
+                    let mut under = Vec::new();
+                    paint::copy_rect(&px, fw * n, (0, 0, fw, fh), &mut under);
+                    for (i, &f) in a.frames.iter().enumerate() {
+                        a.blit(&mut px, fw * n, (i as i32 * fw, 0), &under, a.entry(f), (0, 0, fw, fh));
+                    }
+                    let name = if form == Form::Full { "full" } else { "pill" };
+                    let _ = paint::save_bgra_bmp(&px, fw * n, fh, &dir.join(format!("cat-frames-{name}-{pct}.bmp")));
+                }
+            }
+        }
+        if let Some(mut c) = draw(&mut fonts, &states[0].1, Hot::Collapse, scale)? {
+            draw_cat_into(&mut c, Form::Full, Frame::Awake);
             let _ = paint::save_bmp(&c, &dir.join(format!("widget-hover-collapse-{pct}.bmp")));
         }
     }
@@ -546,6 +781,57 @@ mod tests {
     use super::*;
 
     const WA: (i32, i32, i32, i32) = (0, 0, 1920, 1032); // 1920×1080 з панеллю завдань 48
+
+    #[test]
+    fn atlas_sizes() {
+        // Атлас малюється один раз; однакові кадри зберігаються один раз.
+        for form in [Form::Full, Form::Pill] {
+            for dpi in [96, 144, 192] {
+                for mode in [CatMotion::Still, CatMotion::Calm, CatMotion::Lively] {
+                    let a = Atlas::build(form, dpi, mode).expect("атлас");
+                    let (w, h) = (a.rect.2, a.rect.3);
+                    let s = dpi as f32 / 96.0;
+                    let bases = a.entries.iter().enumerate().filter(|(i, e)| e.base == *i).count();
+                    println!(
+                        "{form:?} {dpi} {mode:?}: {} кадрів, {} записів, {} повних, {} КБ (без стиснення {} КБ)",
+                        a.frames.len(),
+                        a.entries.len(),
+                        bases,
+                        a.px.len() / 1024,
+                        a.frames.len() * (w * h * 4) as usize / 1024
+                    );
+                    assert_eq!(a.slot.len(), a.frames.len());
+                    assert!(a.px.len() <= 3 << 20);
+                    // Кадр, зібраний з атласу, точно збігається з намальованим наново.
+                    for &f in &a.frames {
+                        let mut c = Canvas::new(w as u32, h as u32, s).unwrap();
+                        c.ts = tiny_skia::Transform::from_row(s, 0.0, 0.0, s, -a.rect.0 as f32, -a.rect.1 as f32);
+                        draw_cat_into(&mut c, form, f);
+                        let want = c.bgra_premul();
+                        let mut got = vec![0u8; want.len()];
+                        let clear = vec![0u8; want.len()];
+                        a.blit(&mut got, w, (0, 0), &clear, a.entry(f), (0, 0, w, h));
+                        assert!(got == want, "{form:?} {dpi} {mode:?} {f:?}");
+                        assert!(want.iter().skip(3).step_by(4).any(|&al| al > 0), "{f:?}");
+                    }
+                    // Ділянка оновлення накриває всі пікселі, що змінилися.
+                    for (i, &fa) in a.frames.iter().enumerate() {
+                        for &fb in &a.frames[i + 1..] {
+                            let (ea, eb) = (a.entry(fa), a.entry(fb));
+                            let r = a.dirty(ea, eb);
+                            for y in 0..h {
+                                for x in 0..w {
+                                    if a.px_at(ea, x, y) != a.px_at(eb, x, y) {
+                                        assert!(x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3, "{fa:?}→{fb:?}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn snaps_to_edges_with_margin() {

@@ -59,6 +59,8 @@ export interface WeekDay {
 
 export interface WeekView { first: string; last: string; tz_min: number; categories: CatMeta[]; days: WeekDay[] }
 
+export type CatMotion = 'lively' | 'calm' | 'still';
+
 export interface RoomSettings { motion: boolean; auto_mood: boolean; mood: 'evening' | 'day' | string }
 
 export interface Status {
@@ -73,6 +75,8 @@ export interface Status {
   retention_days: number;
   autostart: boolean;
   room: RoomSettings;
+  /** Рух кота у віджеті. */
+  cat_motion?: CatMotion;
   db_bytes: number;
   tz_min: number;
   now_ms: number;
@@ -98,6 +102,7 @@ export interface SettingsPatch {
   retention_days?: number;
   autostart?: boolean;
   room?: RoomSettings;
+  cat_motion?: CatMotion;
 }
 
 export const api = {

@@ -86,13 +86,29 @@ Filename: "{app}\collector.exe"; Description: "Запустити «{#AppName}»
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#FwRule}"""; Flags: runhidden; RunOnceId: "DelFwRule"; Check: IsAdminInstallMode
 
 [Code]
+function Running(Exe: String): Boolean;
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\cmd.exe'), '/c tasklist /FI "IMAGENAME eq ' + Exe + '" | find /I "' + Exe + '" >nul', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := Code = 0;
+end;
+
 // Зупинити збирач коректно (він запише останній пакет), щоб файли не були зайняті.
-// Кімнату просто закриваємо: вона нічого не пише в базу.
+// Кімнату закриваємо, а якщо за 2 с не закрилася — примусово: вона лише читає базу,
+// тож нічого не втрачається. Інакше відкрита кімната зриває оновлення (файл зайнятий).
 procedure StopCollector();
 var
   Code, I: Integer;
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM room.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  for I := 1 to 8 do
+  begin
+    if not Running('room.exe') then Break;
+    Sleep(250);
+  end;
+  if Running('room.exe') then
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM room.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM collector.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   for I := 1 to 20 do
   begin
