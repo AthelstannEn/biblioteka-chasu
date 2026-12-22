@@ -54,7 +54,7 @@ powershell -ExecutionPolicy Bypass -File tools\audit.ps1
 ### 1. Збірка лише в CI, з атестацією походження
 - GitHub Actions на тег `v*`: `cargo build --release --locked` фіксованою версією Rust (`rust-toolchain.toml`), далі `tools\build-installer.ps1`.
 - `actions/attest-build-provenance` підписує, з якого коміту й якого workflow зібрано кожен файл. Користувач перевіряє командою `gh attestation verify BibliotekaChasu-Setup-x.y.z.exe --repo AthelstannEn/biblioteka-chasu`.
-- **Потрібне рішення:** атестації для приватних репозиторіїв доступні лише в GitHub Enterprise Cloud. Щоб будь-хто міг перевірити програму, репозиторій варто зробити публічним. Відкритий код — найсильніший аргумент «не майнить і не шпигує».
+- Репозиторій публічний: код можна прочитати й зібрати самому, а атестації походження доступні всім.
 
 ### 2. Підпис коду (Authenticode)
 - Без підпису Windows SmartScreen показує «Невідомий видавець» і відлякує користувачів.
@@ -84,4 +84,4 @@ powershell -ExecutionPolicy Bypass -File tools\audit.ps1
 Автооновлення немає навмисно: для нього потрібна мережа. Оновлення ставляться вручну новим інсталятором, через `winget upgrade` або Store. Інсталятор зберігає дані й налаштування.
 
 ## Повідомити про вразливість
-Поки репозиторій приватний — напряму власнику. Після відкриття репозиторію — через GitHub «Report a vulnerability» (приватне повідомлення про вразливість).
+Через GitHub: вкладка Security → «Report a vulnerability» (приватне повідомлення про вразливість) або issue без деталей експлуатації.
