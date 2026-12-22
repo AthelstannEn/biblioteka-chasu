@@ -3,6 +3,7 @@ name = "chas-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Бібліотека часу: спільна логіка (БД, правила, стан збирача, метрики)"
 
 [lib]

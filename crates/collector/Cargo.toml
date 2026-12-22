@@ -3,6 +3,7 @@ name = "collector"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Бібліотека часу: збирач у треї з міні-віджетом"
 
 [[bin]]
