@@ -76,7 +76,7 @@ ${sw('autostart', st.autostart, 'Запускати разом з Windows', 'З�
 <label style="font-weight:800">Видалити записи<select class="sel" style="margin-top:5px" data-change="del-scope" aria-label="Період для видалення"><option value="today" ${ui.deleteScope === 'today' ? raw('selected') : ''}>За сьогодні</option><option value="week" ${ui.deleteScope === 'week' ? raw('selected') : ''}>За останні 7 днів</option><option value="all" ${ui.deleteScope === 'all' ? raw('selected') : ''}>За весь час</option></select></label></div>
 ${ui.askDelete
       ? html`<div style="margin-top:14px;display:flex;align-items:center;gap:10px"><div style="flex-grow:1;font-weight:800">${scopeText}</div><button class="btn k" type="button" data-act="del-no" data-fk="del-no">Залишити</button><button class="btn danger k" type="button" data-act="del-yes">Видалити</button></div>`
-      : html`<div style="margin-top:14px;display:flex;gap:10px"><button class="btn k" type="button" disabled title="Експорт CSV з’явиться на етапі 4">Експорт CSV</button><button class="btn danger k" type="button" data-act="del-ask">Видалити записи</button></div>`}
+      : html`<div style="margin-top:14px;display:flex;gap:10px"><button class="btn k" type="button" data-act="csv" data-scope="all" title="Усі записи в таблицю CSV (Excel, Google Таблиці)">Експорт CSV</button><button class="btn danger k" type="button" data-act="del-ask">Видалити записи</button></div>`}
 </section>
 </div></div>`;
 }
@@ -128,6 +128,11 @@ export const settingsActions: Record<string, (ctx: Ctx, el: HTMLElement) => Prom
   'del-no': (ctx) => {
     ctx.settings.askDelete = false;
     ctx.render();
+  },
+  // Кнопка «Експорт CSV» тут (усі записи) і на тижні (data-scope="week:…").
+  csv: async (ctx, el) => {
+    const name = await api.exportCsv(el.dataset.scope ?? 'all');
+    if (name) ctx.toast(`Збережено: ${name}`);
   },
   'del-yes': async (ctx) => {
     ctx.settings.askDelete = false;

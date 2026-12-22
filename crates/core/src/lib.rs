@@ -5,6 +5,7 @@
 //! й метрики можна тестувати з підробленим годинником.
 
 pub mod db;
+pub mod export;
 pub mod metrics;
 pub mod model;
 pub mod rules;

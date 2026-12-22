@@ -112,4 +112,6 @@ export const api = {
   deleteRecords: (scope: 'today' | 'week' | 'all') => invoke<void>('delete_records', { scope }),
   startCollector: () => invoke<void>('start_collector'),
   initialView: () => invoke<string>('initial_view'),
+  /** 'all' або 'week:YYYY-MM-DD'. Повертає назву збереженого файлу, null — скасовано. */
+  exportCsv: (scope: string) => invoke<string | null>('export_csv', { scope }),
 };

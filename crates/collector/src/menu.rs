@@ -37,8 +37,6 @@ const HOVER_FILL: u32 = 0x1D333C;
 const DIVIDER: u32 = 0x33505A;
 const DANGER: u32 = 0xFFCDBC;
 const DANGER_HOVER: u32 = 0xFFE4DA;
-/// Текст недоступної кнопки: TEXT на 40 % поверх PANEL.
-const DISABLED: u32 = 0x77807C;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
@@ -54,11 +52,13 @@ pub enum Act {
     Exit,
 }
 
-impl Act {
-    /// Згорнутий віджет з'явиться на етапі 4, поки кнопка неактивна.
-    pub fn enabled(self) -> bool {
-        self != Act::WidgetPill
-    }
+/// Вигляд віджета, як його вибрано в меню (а не як він зараз на екрані: під повноекранною
+/// програмою віджет ховається сам, але вибір лишається).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WidgetChoice {
+    Full,
+    Pill,
+    Hidden,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -68,7 +68,7 @@ pub struct MenuView {
     /// «3 год 37 хв»
     pub total: String,
     pub paused: bool,
-    pub widget_visible: bool,
+    pub widget: WidgetChoice,
 }
 
 type Box4 = (f32, f32, f32, f32);
@@ -127,7 +127,7 @@ pub fn draw(fonts: &mut Fonts, v: &MenuView, hover: Option<Act>, s: f32) -> Resu
     }
 
     for (act, b) in items(v.paused) {
-        let hot = hover == Some(act) && act.enabled();
+        let hot = hover == Some(act);
         match act {
             Act::OpenRoom => {
                 c.round_rect(b.0, b.1, b.2, b.3, 10.0, if hot { ACCENT_HOVER } else { ACCENT });
@@ -139,14 +139,13 @@ pub fn draw(fonts: &mut Fonts, v: &MenuView, hover: Option<Act>, s: f32) -> Resu
                     c.round_rect(18.0, 173.3, 306.0, 215.3, 10.0, PANEL);
                 }
                 let on = match act {
-                    Act::WidgetFull => v.widget_visible,
-                    Act::WidgetHide => !v.widget_visible,
+                    Act::WidgetFull => v.widget == WidgetChoice::Full,
+                    Act::WidgetPill => v.widget == WidgetChoice::Pill,
+                    Act::WidgetHide => v.widget == WidgetChoice::Hidden,
                     _ => false,
                 };
                 let (fill, fg) = if on {
                     (Some(TEXT), 0x1F2F2E)
-                } else if !act.enabled() {
-                    (None, DISABLED)
                 } else if hot {
                     (Some(0x2B4852), TEXT)
                 } else {
@@ -313,7 +312,7 @@ impl Menu {
         let (x, y) = (x as f32 / self.scale - PAD_X, y as f32 / self.scale - PAD_T);
         items(paused)
             .into_iter()
-            .find(|(a, b)| a.enabled() && x >= b.0 && x <= b.2 && y >= b.1 && y <= b.3)
+            .find(|(_, b)| x >= b.0 && x <= b.2 && y >= b.1 && y <= b.3)
             .map(|(a, _)| a)
     }
 
@@ -349,12 +348,12 @@ pub fn preview(fonts: &mut Fonts, dir: &std::path::Path) -> Result<()> {
         status: "Записую: Документи і ТЗ".into(),
         total: "3 год 37 хв".into(),
         paused: false,
-        widget_visible: true,
+        widget: WidgetChoice::Full,
     };
     let paused = MenuView {
         status: "На паузі до 14:05, активно сьогодні".into(),
         paused: true,
-        widget_visible: false,
+        widget: WidgetChoice::Pill,
         ..live.clone()
     };
     for s in [1.0f32, 1.5] {

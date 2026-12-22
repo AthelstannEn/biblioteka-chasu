@@ -11,11 +11,12 @@ mod paths;
 
 mod data;
 mod ipc;
+mod save;
 
 use chas_core::db::Db;
 use chas_core::rules::Rules;
 use chas_core::settings::{RoomSettings, Settings};
-use chas_core::time::{local_day, parse_date};
+use chas_core::time::{format_iso, local_day, parse_date, weekday};
 use paths::Paths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -218,6 +219,37 @@ async fn delete_records(scope: String) -> Result<(), String> {
     ipc::send(&format!("delete {from} {to}"))
 }
 
+/// Експорт у CSV: `all` — усі записи, `week:YYYY-MM-DD` — тиждень з понеділка, що містить дату.
+/// Шлях вибирає людина у вікні «Зберегти як». Повертає назву збереженого файлу (None — скасовано).
+#[tauri::command]
+async fn export_csv(window: tauri::WebviewWindow, scope: String) -> Result<Option<String>, String> {
+    let paths = Paths::resolve();
+    let tz = tz_offset_min();
+    let today = local_day(now_ms(), tz);
+    let (first, last, name) = if scope == "all" {
+        (None, today, format!("biblioteka-chasu-{}.csv", format_iso(today)))
+    } else if let Some(d) = scope.strip_prefix("week:") {
+        let d = parse_date(d).ok_or("Неправильна дата")?;
+        let monday = d - weekday(d) as i64;
+        (Some(monday), monday + 6, format!("biblioteka-chasu-{}_{}.csv", format_iso(monday), format_iso(monday + 6)))
+    } else {
+        return Err("Невідомий період".into());
+    };
+    let db = open_db(&paths)?;
+    let (rules, _) = Rules::load_or_create(&paths.rules);
+    let (from, to) = match first {
+        Some(f) => (chas_core::time::day_start_utc(f - 1, tz), chas_core::time::day_start_utc(last + 2, tz)),
+        None => (0, i64::MAX),
+    };
+    let segs = db.segments_overlapping(from, to).map_err(|e| e.to_string())?;
+    let first = first.unwrap_or_else(|| segs.iter().map(|s| local_day(s.start_ms, s.tz_min)).min().unwrap_or(today));
+    let text = chas_core::export::csv(&segs, &rules, first, last);
+    let owner = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    let Some(path) = save::ask_csv_path(owner, name)? else { return Ok(None) };
+    std::fs::write(&path, text).map_err(|e| format!("Не вдалося записати {}: {e}", path.display()))?;
+    Ok(Some(path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())))
+}
+
 /// З якого екрана почати: `room.exe --settings` (пункт «Налаштування» в меню трею).
 #[tauri::command]
 fn initial_view() -> &'static str {
@@ -295,7 +327,8 @@ fn main() {
             resume,
             delete_records,
             start_collector,
-            initial_view
+            initial_view,
+            export_csv
         ])
         .run(tauri::generate_context!())
         .expect("room");

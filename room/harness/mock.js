@@ -14,6 +14,7 @@
     week: () => fx.week,
     status: () => fx.status,
     rules: () => fx.rules,
+    export_csv: (a) => (a.scope === 'all' ? 'biblioteka-chasu-all.csv' : 'biblioteka-chasu-week.csv'),
   };
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },

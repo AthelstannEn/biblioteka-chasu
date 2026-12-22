@@ -5,13 +5,13 @@
 //! Опитування вікна немає: таймер раз на 10 с лише перевіряє неактивність,
 //! сон і північ.
 
-use crate::menu::{self, Act, Anchor, Menu, MenuView};
+use crate::menu::{self, Act, Anchor, Menu, MenuView, WidgetChoice};
 use crate::paint::{self, Fonts};
 use crate::paths::Paths;
 use crate::procinfo::{self, ProcCache};
 use crate::rawinput::InputState;
 use crate::tray::{Tray, TrayState, WM_TRAY};
-use crate::widget::{self, View, Widget};
+use crate::widget::{self, Form, Hot, View, Widget};
 use crate::{autostart, logf, win};
 use chas_core::db::Db;
 use chas_core::model::{InputCounts, MinuteInputs};
@@ -28,7 +28,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use std::time::SystemTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -37,8 +39,6 @@ const MAIN_CLASS: PCWSTR = w!("BibliotekaChasuMain");
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
 /// Позначка команд від room.exe у WM_COPYDATA («BCH1»).
 pub const IPC_MAGIC: usize = 0x4243_4831;
-/// Повний віджет 240×120 уже працює; згорнутий вигляд, прилипання до країв і
-/// приховування під повноекранною програмою — етап 4.
 const WIDGET_ENABLED: bool = true;
 
 const TIMER_TICK: usize = 1;
@@ -46,6 +46,10 @@ const TIMER_FLUSH: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_RESUME: usize = 4;
 const TIMER_TASKBAR: usize = 5;
+const TIMER_FULLSCREEN: usize = 6;
+/// Як часто перевіряти, чи не відкрито повноекранну програму (відео на весь екран
+/// в тому самому вікні браузера не змінює переднє вікно, тож лише подій замало).
+const FULLSCREEN_MS: u32 = 2_000;
 /// Скільки чекати, чи клік по панелі завдань був кліком по нашій іконці.
 const TASKBAR_GRACE_MS: u32 = 700;
 /// Допуск між нашою позначкою власного введення і часом з GetLastInputInfo.
@@ -204,6 +208,7 @@ pub fn run(paths: Paths) -> Result<(), String> {
         }
         SetTimer(hwnd, TIMER_TICK, TICK_MS, None);
         SetTimer(hwnd, TIMER_FLUSH, settings.flush_interval_sec * 1000, None);
+        SetTimer(hwnd, TIMER_FULLSCREEN, FULLSCREEN_MS, None);
 
         let app = App {
             paths,
@@ -326,6 +331,7 @@ impl App {
         self.hook_names(info.owner_pid);
         let fg = self.make_fg(info.exe, info.title);
         self.tracker.on_foreground(now, fg);
+        self.check_fullscreen();
         self.refresh_ui(false);
     }
 
@@ -582,6 +588,7 @@ impl App {
         if let Some(w) = self.widget.as_mut() {
             w.ensure_visible();
         }
+        self.check_fullscreen();
         self.refresh_ui(false);
     }
 
@@ -726,9 +733,11 @@ impl App {
         }
     }
 
+    /// Показати чи сховати віджет. `save` — це вибір людини (меню), його запам'ятати.
     pub fn show_widget(&mut self, on: bool, save: bool) {
         if on && self.widget.is_none() {
-            match Widget::create(self.settings.widget.x.zip(self.settings.widget.y)) {
+            let form = if self.settings.widget.collapsed { Form::Pill } else { Form::Full };
+            match Widget::create(self.settings.widget.x.zip(self.settings.widget.y), form) {
                 Ok(w) => self.widget = Some(w),
                 Err(e) => {
                     logf!("віджет: {e}");
@@ -736,18 +745,56 @@ impl App {
                 }
             }
         }
-        if let Some(w) = self.widget.as_mut() {
-            w.invalidate();
-        }
-        if on {
-            self.refresh_ui(false);
-        }
-        if let Some(w) = self.widget.as_ref() {
-            w.show(on);
-        }
         if save {
             self.settings.widget.visible = on;
             self.save_settings();
+        }
+        if on {
+            self.check_fullscreen();
+        }
+        self.apply_widget_visibility();
+    }
+
+    /// Повний чи згорнутий вигляд (з меню або кліком по віджету). Показує віджет, якщо сховано.
+    pub fn set_widget_form(&mut self, form: Form) {
+        self.settings.widget.collapsed = form == Form::Pill;
+        if let Some(w) = self.widget.as_mut() {
+            w.set_form(form);
+        }
+        self.show_widget(true, true);
+        self.save_widget_position();
+    }
+
+    /// Віджет видно, якщо його вибрано і на його моніторі немає повноекранної програми.
+    fn apply_widget_visibility(&mut self) {
+        let want = self.settings.widget.visible;
+        let Some(w) = self.widget.as_mut() else { return };
+        let show = want && !w.covered;
+        if show == w.is_visible() {
+            return;
+        }
+        w.invalidate();
+        w.show(show);
+        if show {
+            self.refresh_ui(false);
+        }
+    }
+
+    /// Сховати віджет під повноекранною програмою й повернути, коли вона закриється.
+    /// Вибір у меню це не змінює.
+    pub fn check_fullscreen(&mut self) {
+        if !self.settings.widget.visible {
+            return;
+        }
+        let Some(w) = self.widget.as_mut() else { return };
+        if w.dragging() {
+            return;
+        }
+        let covered = widget::fullscreen_covers(w.hwnd);
+        if covered != w.covered {
+            w.covered = covered;
+            logf!("віджет: {}", if covered { "сховано під повноекранною програмою" } else { "повернуто" });
+            self.apply_widget_visibility();
         }
     }
 
@@ -760,33 +807,88 @@ impl App {
         }
     }
 
-    pub fn widget_in_button(&self, x: i32, y: i32) -> bool {
-        self.widget.as_ref().is_some_and(|w| w.in_button(x, y))
+    fn widget_client_point(&self) -> Option<POINT> {
+        let w = self.widget.as_ref()?;
+        let mut p = POINT::default();
+        let mut r = RECT::default();
+        unsafe {
+            GetCursorPos(&mut p).ok()?;
+            GetWindowRect(w.hwnd, &mut r).ok()?;
+        }
+        Some(POINT { x: p.x - r.left, y: p.y - r.top })
     }
 
-    pub fn widget_hover(&mut self, hover: bool) {
+    /// Курсор-рука над тим, що натискається.
+    pub fn widget_cursor_clickable(&self) -> bool {
+        let (Some(w), Some(p)) = (self.widget.as_ref(), self.widget_client_point()) else { return false };
+        !w.dragging() && w.clickable(w.hit(p.x, p.y))
+    }
+
+    pub fn widget_hover(&mut self, inside: bool) {
+        let p = if inside { self.widget_client_point() } else { None };
+        let Some(w) = self.widget.as_mut() else { return };
+        let hot = if w.dragging() { Hot::None } else { p.map_or(Hot::None, |p| w.hit(p.x, p.y)) };
+        if w.hot != hot {
+            w.hot = hot;
+            self.refresh_ui(false);
+        }
+    }
+
+    pub fn widget_press(&mut self) {
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() {
+            return;
+        }
         if let Some(w) = self.widget.as_mut() {
-            if w.hover != hover {
-                w.hover = hover;
-                self.refresh_ui(false);
-            }
+            w.press(p);
+        }
+    }
+
+    /// Рух з натиснутою кнопкою. true — віджет перетягують.
+    pub fn widget_drag(&mut self) -> bool {
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() {
+            return false;
+        }
+        let Some(w) = self.widget.as_mut() else { return false };
+        let was = w.dragging();
+        let moved = w.drag_to(p);
+        if moved && !was {
+            w.hot = Hot::None;
+            self.refresh_ui(false);
+        }
+        moved
+    }
+
+    /// Кнопку відпущено: кінець перетягування або клік.
+    pub fn widget_release(&mut self) {
+        let p = self.widget_client_point();
+        let Some(w) = self.widget.as_mut() else { return };
+        let form = w.form;
+        let hit = p.map_or(Hot::None, |p| w.hit(p.x, p.y));
+        match w.release() {
+            Some(true) => self.save_widget_position(),
+            Some(false) => match (hit, form) {
+                (Hot::Pause, _) => self.toggle_pause(),
+                (Hot::Collapse, _) => self.set_widget_form(Form::Pill),
+                (Hot::Body, Form::Pill) => self.set_widget_form(Form::Full),
+                _ => {}
+            },
+            None => {}
+        }
+        self.widget_hover(true);
+    }
+
+    /// Захоплення миші забрали посеред перетягування (Esc, інше вікно): зберегти, де лишився.
+    pub fn widget_capture_lost(&mut self) {
+        if let Some(true) = self.widget.as_mut().and_then(|w| w.release()) {
+            self.save_widget_position();
         }
     }
 
     pub fn widget_dpi_changed(&mut self, suggested: &RECT) {
         if let Some(w) = self.widget.as_mut() {
-            unsafe {
-                let _ = SetWindowPos(
-                    w.hwnd,
-                    HWND_TOPMOST,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOACTIVATE,
-                );
-            }
-            w.invalidate();
+            w.dpi_changed(suggested);
         }
         self.refresh_ui(false);
     }
@@ -795,26 +897,28 @@ impl App {
         self.db_today_active + self.tracker.unflushed_active_ms(now, self.today_start, self.last_flush)
     }
 
-    /// Категорія поточного вікна: назва й колір.
-    fn current_category(&self) -> Option<(String, u32)> {
+    /// Категорія поточного вікна: назва, колір, іконка.
+    fn current_category(&self) -> Option<(String, u32, String)> {
         let f = self.tracker.foreground()?;
         let m = self.rules.classify(&f.exe, f.title.as_deref());
         let cat = self.rules.category(m.category);
         Some((
             cat.map_or_else(|| "Інше".to_string(), |c| c.name.clone()),
             cat.map_or(0xA3AFBA, |c| paint::parse_hex(&c.color)),
+            cat.map_or_else(|| "dots".to_string(), |c| c.icon.clone()),
         ))
     }
 
     fn view(&self, now: i64) -> View {
         let status = self.tracker.status();
         let tz = self.tracker.tz();
-        let (line, dot) = match &status {
-            Status::Active => self.current_category().unwrap_or_else(|| ("Очікую вікно".to_string(), 0xA3AFBA)),
-            Status::Excluded => ("Не записується".to_string(), 0xA3AFBA),
-            Status::Idle { since_ms } => (format!("Неактивно {} хв", ((now - since_ms) / MIN).max(0)), 0xA3AFBA),
-            Status::Paused { since_ms } => (format!("Запис на паузі з {}", fmt_clock(*since_ms, tz)), 0xF6EAD2),
-            Status::Away => ("Екран заблоковано".to_string(), 0xA3AFBA),
+        let grey = |t: String| (t, 0xA3AFBA, String::new());
+        let (line, dot, icon) = match &status {
+            Status::Active => self.current_category().unwrap_or_else(|| grey("Очікую вікно".to_string())),
+            Status::Excluded => grey("Не записується".to_string()),
+            Status::Idle { since_ms } => grey(format!("Неактивно {} хв", ((now - since_ms) / MIN).max(0))),
+            Status::Paused { since_ms } => (format!("Запис на паузі з {}", fmt_clock(*since_ms, tz)), 0xF6EAD2, String::new()),
+            Status::Away => grey("Екран заблоковано".to_string()),
         };
         View {
             time: fmt_hmm(self.today_active_ms(now)),
@@ -822,6 +926,7 @@ impl App {
             paused: matches!(status, Status::Paused { .. }),
             line,
             dot,
+            icon,
         }
     }
 
@@ -844,7 +949,11 @@ impl App {
             status,
             total: fmt_duration(self.today_active_ms(now)),
             paused: self.tracker.is_paused(),
-            widget_visible: self.widget.as_ref().is_some_and(|w| w.is_visible()),
+            widget: match (self.settings.widget.visible, self.settings.widget.collapsed) {
+                (false, _) => WidgetChoice::Hidden,
+                (true, false) => WidgetChoice::Full,
+                (true, true) => WidgetChoice::Pill,
+            },
         }
     }
 
@@ -948,9 +1057,9 @@ impl App {
                 self.close_menu();
                 self.open_room();
             }
-            Act::WidgetFull => self.show_widget(true, true),
+            Act::WidgetFull => self.set_widget_form(Form::Full),
+            Act::WidgetPill => self.set_widget_form(Form::Pill),
             Act::WidgetHide => self.show_widget(false, true),
-            Act::WidgetPill => {}
             Act::Pause15 => self.pause_until(Some(now + 15 * MIN)),
             Act::Pause60 => self.pause_until(Some(now + 60 * MIN)),
             Act::PauseTomorrow => self.pause_until(Some(next_local_midnight(now, self.tracker.tz()))),
@@ -1140,6 +1249,9 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 TIMER_TASKBAR => {
                     with_app(|a| a.on_taskbar_timer());
                 }
+                TIMER_FULLSCREEN => {
+                    with_app(|a| a.check_fullscreen());
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -1217,13 +1329,9 @@ fn lparam_point(lparam: LPARAM) -> POINT {
 
 unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_NCHITTEST => {
-            let p = lparam_point(lparam);
-            let mut r = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut r);
-            let inside = with_app(|a| a.widget_in_button(p.x - r.left, p.y - r.top)).unwrap_or(false);
-            return LRESULT(if inside { HTCLIENT as isize } else { HTCAPTION as isize });
-        }
+        // Уся площа — клієнтська: перетягування й кліки обробляємо самі, щоб відрізнити
+        // клік (розгорнути, пауза) від перетягування і прилипати до країв під час руху.
+        WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         // Запит закрити ззовні (taskkill, менеджери задач) стосується всієї програми:
         // передаємо головному вікну, щоб записати останній пакет і вийти коректно.
@@ -1236,11 +1344,20 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         }
         WM_SETCURSOR => {
             if win::loword(lparam.0 as usize) == HTCLIENT {
-                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                let hand = with_app(|a| a.widget_cursor_clickable()).unwrap_or(false);
+                if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(c);
                 }
                 return LRESULT(1);
             }
+        }
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            with_app(|a| {
+                a.mark_own_input();
+                a.widget_press();
+            });
+            return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT {
@@ -1250,9 +1367,12 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 dwHoverTime: 0,
             };
             let _ = TrackMouseEvent(&mut tme);
+            let captured = GetCapture() == hwnd;
             with_app(|a| {
                 a.mark_own_input();
-                a.widget_hover(true);
+                if !(captured && a.widget_drag()) {
+                    a.widget_hover(true);
+                }
             });
             return LRESULT(0);
         }
@@ -1263,11 +1383,17 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         WM_LBUTTONUP => {
             with_app(|a| {
                 a.mark_own_input();
-                a.toggle_pause();
+                a.widget_release();
             });
+            // Поза with_app: ReleaseCapture одразу надсилає WM_CAPTURECHANGED сюди ж.
+            let _ = ReleaseCapture();
             return LRESULT(0);
         }
-        WM_RBUTTONUP | WM_NCRBUTTONUP => {
+        WM_CAPTURECHANGED => {
+            with_app(|a| a.widget_capture_lost());
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
             with_app(|a| {
                 a.mark_own_input();
                 let r = a.widget_rect();
@@ -1276,10 +1402,6 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             return LRESULT(0);
         }
         WM_CONTEXTMENU => return LRESULT(0),
-        WM_EXITSIZEMOVE => {
-            with_app(|a| a.save_widget_position());
-            return LRESULT(0);
-        }
         WM_DPICHANGED => {
             let r = *(lparam.0 as *const RECT);
             with_app(|a| a.widget_dpi_changed(&r));

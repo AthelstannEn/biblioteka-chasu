@@ -6,6 +6,8 @@ use std::path::Path;
 #[serde(default)]
 pub struct WidgetSettings {
     pub visible: bool,
+    /// Згорнутий вигляд 148×40 замість повного 240×120.
+    pub collapsed: bool,
     /// Позиція лівого верхнього кута у фізичних пікселях віртуального екрана.
     pub x: Option<i32>,
     pub y: Option<i32>,
@@ -13,7 +15,7 @@ pub struct WidgetSettings {
 
 impl Default for WidgetSettings {
     fn default() -> Self {
-        WidgetSettings { visible: true, x: None, y: None }
+        WidgetSettings { visible: true, collapsed: false, x: None, y: None }
     }
 }
 

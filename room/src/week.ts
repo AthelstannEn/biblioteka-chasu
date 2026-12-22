@@ -58,7 +58,7 @@ export function renderWeek(ctx: Ctx, w: WeekView, st: Status): Raw {
   const thisWeek = w.days.some((d) => d.day === todayIso);
   return html`<div class="abs" style="left:24px;right:24px;top:66px;display:flex;align-items:flex-end;justify-content:space-between">
 <div><h1 class="serif" style="margin:0;font-size:32px;line-height:1.1">${rangeLabel(w.first, w.last)}</h1><div class="muted" style="font-weight:700">${summary}</div></div>
-<div style="display:flex;gap:8px"><button class="btn k" type="button" data-nav="week" data-date="${isoAdd(w.first, -7)}">Попередній тиждень</button>${thisWeek ? '' : html`<button class="btn k" type="button" data-nav="week" data-date="${isoAdd(w.first, 7)}">Наступний тиждень</button>`}<button class="btn k" type="button" disabled title="Експорт CSV з’явиться на етапі 4">Експорт CSV</button></div></div>
+<div style="display:flex;gap:8px"><button class="btn k" type="button" data-nav="week" data-date="${isoAdd(w.first, -7)}">Попередній тиждень</button>${thisWeek ? '' : html`<button class="btn k" type="button" data-nav="week" data-date="${isoAdd(w.first, 7)}">Наступний тиждень</button>`}<button class="btn k" type="button" data-act="csv" data-scope="week:${w.first}" title="Цей тиждень у таблицю CSV">Експорт CSV</button></div></div>
 <div role="group" aria-label="Виділити полицю" class="abs" style="left:24px;top:134px;display:flex;gap:6px">${legend}</div>
 <div class="abs wwall">${rows}</div>`;
 }

@@ -159,6 +159,25 @@ impl Canvas {
         self.line(svg(d), hex, width, true, ts);
     }
 
+    /// Контур із сітки іконки (напр. 24×24), зсунутий на (dx, dy) і масштабований `s`; товщина — у сітці.
+    #[allow(clippy::too_many_arguments)]
+    pub fn svg_line_scaled(&mut self, d: &str, hex: u32, width: f32, round_cap: bool, dx: f32, dy: f32, s: f32) {
+        let ts = self.at(dx, dy, s);
+        self.line(svg(d), hex, width, round_cap, ts);
+    }
+
+    pub fn svg_fill_scaled(&mut self, d: &str, hex: u32, dx: f32, dy: f32, s: f32) {
+        let ts = self.at(dx, dy, s);
+        self.fill(svg(d), hex, ts);
+    }
+
+    /// Заливка з обведенням (як fill + stroke у SVG).
+    #[allow(clippy::too_many_arguments)]
+    pub fn svg_outlined(&mut self, d: &str, fill: u32, outline: u32, width: f32, dx: f32, dy: f32, s: f32) {
+        let ts = self.at(dx, dy, s);
+        self.fill_outlined(d, fill, outline, width, ts);
+    }
+
     /// Пікселі BGRA з перемноженою альфою — формат для UpdateLayeredWindow.
     pub fn bgra_premul(&self) -> Vec<u8> {
         let mut out = self.pm.data().to_vec();

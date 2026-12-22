@@ -1,4 +1,5 @@
-//! Мінімальний розбір SVG-контурів із дизайну (M L H V Q C Z, абсолютні й відносні).
+//! Мінімальний розбір SVG-контурів із дизайну (M L H V Q C A Z, абсолютні й відносні).
+//! Дуги (A) перетворюються на кубічні криві, як радить специфікація SVG (додаток F.6).
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
@@ -123,6 +124,15 @@ pub fn parse(d: &str) -> Vec<Cmd> {
                     y = oy + p[5];
                 }
             }
+            'A' => {
+                for p in n.as_chunks::<7>().0 {
+                    let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
+                    let (ex, ey) = (ox + p[5], oy + p[6]);
+                    arc(&mut out, (x, y), (p[0], p[1]), p[2], p[3] != 0.0, p[4] != 0.0, (ex, ey));
+                    x = ex;
+                    y = ey;
+                }
+            }
             'Z' => {
                 out.push(Cmd::Close);
                 x = sx;
@@ -133,6 +143,62 @@ pub fn parse(d: &str) -> Vec<Cmd> {
         let _ = (ox, oy);
     }
     out
+}
+
+/// Дуга еліпса від `a` до `b` кубічними кривими (не більше чверті оберту на криву).
+fn arc(out: &mut Vec<Cmd>, a: (f32, f32), r: (f32, f32), rot_deg: f32, large: bool, sweep: bool, b: (f32, f32)) {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (mut rx, mut ry) = (r.0.abs(), r.1.abs());
+    if a == b {
+        return;
+    }
+    if rx == 0.0 || ry == 0.0 {
+        out.push(Cmd::Line(b.0, b.1));
+        return;
+    }
+    let (sin, cos) = rot_deg.to_radians().sin_cos();
+    let (dx, dy) = ((a.0 - b.0) / 2.0, (a.1 - b.1) / 2.0);
+    let (x1, y1) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+    // Замалий радіус збільшується, щоб дуга дотягнулася (F.6.6).
+    let l = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry);
+    if l > 1.0 {
+        rx *= l.sqrt();
+        ry *= l.sqrt();
+    }
+    let num = (rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1).max(0.0);
+    let den = rx * rx * y1 * y1 + ry * ry * x1 * x1;
+    let mut k = (num / den).sqrt();
+    if large == sweep {
+        k = -k;
+    }
+    let (cx1, cy1) = (k * rx * y1 / ry, -k * ry * x1 / rx);
+    let (cx, cy) = (cos * cx1 - sin * cy1 + (a.0 + b.0) / 2.0, sin * cx1 + cos * cy1 + (a.1 + b.1) / 2.0);
+    let ang = |ux: f32, uy: f32| uy.atan2(ux);
+    let t1 = ang((x1 - cx1) / rx, (y1 - cy1) / ry);
+    let mut dt = ang((-x1 - cx1) / rx, (-y1 - cy1) / ry) - t1;
+    if sweep && dt < 0.0 {
+        dt += 2.0 * PI;
+    } else if !sweep && dt > 0.0 {
+        dt -= 2.0 * PI;
+    }
+    let n = (dt.abs() / FRAC_PI_2 - 1e-4).ceil().max(1.0) as usize;
+    let step = dt / n as f32;
+    let h = 4.0 / 3.0 * (step / 4.0).tan();
+    // Точка й дотична на еліпсі для кута t.
+    let pt = |t: f32| {
+        let (st, ct) = t.sin_cos();
+        let (px, py) = (rx * ct, ry * st);
+        let (tx, ty) = (-rx * st, ry * ct);
+        ((cos * px - sin * py + cx, sin * px + cos * py + cy), (cos * tx - sin * ty, sin * tx + cos * ty))
+    };
+    let mut t = t1;
+    for i in 0..n {
+        let (p0, d0) = pt(t);
+        let (p1, d1) = pt(t + step);
+        let end = if i + 1 == n { b } else { p1 };
+        out.push(Cmd::Cubic(p0.0 + h * d0.0, p0.1 + h * d0.1, p1.0 - h * d1.0, p1.1 - h * d1.1, end.0, end.1));
+        t += step;
+    }
 }
 
 #[cfg(test)]
@@ -155,5 +221,34 @@ mod tests {
         assert_eq!(p[7], Cmd::Line(16.0, 17.0));
         assert_eq!(p[8], Cmd::Line(12.0, 17.0));
         assert_eq!(parse("M-34 -4Q-36 -32 0 -33Q36 -32 35 -6Q30 8 0 8Q-30 8 -34 -4z").len(), 6);
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn arcs_become_quarter_cubics() {
+        // Голова кота з макета: дві чверті кола r=7.
+        let p = parse("M3 4l6 4h6l6-4v10a7 7 0 0 1-7 7h-4a7 7 0 0 1-7-7z");
+        let cubics: Vec<_> = p.iter().filter_map(|c| if let Cmd::Cubic(a, b, c, d, e, f) = c { Some([*a, *b, *c, *d, *e, *f]) } else { None }).collect();
+        assert_eq!(cubics.len(), 2);
+        // Як у вручну записаній кривій іконки трею: C21 17.866 17.866 21 14 21.
+        let c = cubics[0];
+        assert!(near(c[0], 21.0) && near(c[1], 17.866) && near(c[2], 17.866) && near(c[3], 21.0) && near(c[4], 14.0) && near(c[5], 21.0), "{c:?}");
+        // Повне коло двома півдугами (глобус) — 4 криві, кінець точно в початку.
+        let g = parse("M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18");
+        assert_eq!(g.iter().filter(|c| matches!(c, Cmd::Cubic(..))).count(), 4);
+        assert_eq!(g.last(), Some(&Cmd::Cubic(g_last(&g).0, g_last(&g).1, g_last(&g).2, g_last(&g).3, 12.0, 3.0)));
+        // Місяць (A з великою дугою) розбирається без паніки й закінчується в заданій точці.
+        let m = parse("M20 14.5A8.500 8.500 0 1 1 10.500 4 7 7 0 0 0 20 14.5z");
+        assert!(matches!(m[m.len() - 2], Cmd::Cubic(_, _, _, _, x, y) if near(x, 20.0) && near(y, 14.5)));
+    }
+
+    fn g_last(g: &[Cmd]) -> (f32, f32, f32, f32) {
+        match g.last() {
+            Some(Cmd::Cubic(a, b, c, d, _, _)) => (*a, *b, *c, *d),
+            _ => (0.0, 0.0, 0.0, 0.0),
+        }
     }
 }
