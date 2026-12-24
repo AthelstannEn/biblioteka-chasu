@@ -278,6 +278,7 @@ impl Tracker {
                 exe: None,
                 title: None,
             });
+            self.edge = self.edge.max(now);
             if kind == Kind::Idle {
                 self.idle_since = None;
                 self.open_plain(now, Kind::Idle);
@@ -373,6 +374,19 @@ impl Tracker {
             .sum()
     }
 
+    /// Тихий час: частина поточного активного відрізка після останнього введення.
+    /// Якщо тиша дотягне до порогу неактивності, саме цей шматок і буде вирізано заднім
+    /// числом. Тому віджет його не показує: лічильник стоїть, поки немає введення,
+    /// і доганяє, коли людина повертається раніше. Назад він не відкочується.
+    /// Для зустрічей (Teams, Zoom, Meet) тиші не буває.
+    pub fn quiet_ms(&self, now: i64, last_input: i64, day_start: i64) -> i64 {
+        if self.kind() != Kind::Active || self.fg.as_ref().is_some_and(|f| f.meeting) {
+            return 0;
+        }
+        let Some(c) = self.cur.as_ref().filter(|c| c.kind == Kind::Active) else { return 0 };
+        (now - last_input.min(now).max(self.edge).max(c.start_ms).max(day_start)).max(0)
+    }
+
     // ---------- внутрішнє ----------
 
     fn cur_start(&self) -> i64 {
@@ -456,11 +470,10 @@ impl Tracker {
 
     fn open_active(&mut self, at: i64, reason: Reason) {
         let carry = self.carry.take();
-        let Some(fg) = self.fg.as_ref() else { return };
-        if fg.excluded {
+        let Some(fg) = self.fg.as_ref().filter(|f| !f.excluded) else {
             self.edge = self.edge.max(at);
             return;
-        }
+        };
         let title = if self.cfg.store_titles { fg.title.clone() } else { None };
         let (start, reason) = match carry {
             Some((s, r)) if s <= at => (s, if r == Reason::Switch { Reason::Switch } else { reason }),
@@ -479,12 +492,11 @@ impl Tracker {
             };
             if let Some(mut s) = self.closed.pop_if(same) {
                 s.end_ms = at;
-                self.edge = s.start_ms;
                 self.cur = Some(s);
                 return;
             }
         }
-        self.edge = start;
+        self.edge = self.edge.max(start);
         self.cur = Some(Segment {
             id: None,
             start_ms: start,
@@ -899,6 +911,29 @@ mod tests {
     }
 
     #[test]
+    fn counter_stands_still_without_input_and_never_goes_back() {
+        let mut s = Sim::new();
+        s.fg("WINWORD.EXE", "ТЗ.docx");
+        s.work(10 * MIN);
+        let shown = |s: &Sim| s.t.unflushed_active_ms(s.now, 0, 0) - s.t.quiet_ms(s.now, s.last_input, 0);
+        assert_eq!(shown(&s), 10 * MIN);
+        s.wait(2 * MIN); // читає, не торкаючись миші: лічильник стоїть
+        assert_eq!(shown(&s), 10 * MIN);
+        s.work(10 * SEC); // повернувся раніше за 3 хв: ці 2 хв зараховані
+        assert_eq!(shown(&s), 12 * MIN + 10 * SEC);
+        s.wait(2 * MIN);
+        assert_eq!(shown(&s), 12 * MIN + 10 * SEC);
+        s.wait(2 * MIN); // поріг неактивності: вирізано рівно те, чого лічильник не показував
+        assert_eq!(s.t.kind(), Kind::Idle);
+        assert_eq!(shown(&s), 12 * MIN + 10 * SEC);
+        // На зустрічі тиші немає.
+        s.fg("ms-teams.exe", "Нарада");
+        s.t.on_title(s.now, Some("Нарада".into()), false, true);
+        s.wait(2 * MIN);
+        assert_eq!(s.t.quiet_ms(s.now, s.last_input, 0), 0);
+    }
+
+    #[test]
     fn title_changed_while_idle_does_not_count_twice() {
         let mut s = Sim::new();
         s.fg("chrome.exe", "a");
@@ -942,6 +977,7 @@ mod tests {
             let mut last_flush = s.now;
             let mut had_excluded = false;
             let mut last_fg = s.now; // збирач скидає очікування заголовка при перемиканні вікна
+            let mut shown_before: Option<(i64, i64)> = None; // (день, показано з урахуванням тиші)
             let apps = ["WINWORD.EXE", "chrome.exe", "EXCEL.EXE", "explorer.exe"];
             for _ in 0..600 {
                 match next(12) {
@@ -986,8 +1022,24 @@ mod tests {
                     8 if next(20) == 0 => {
                         // Сон без повідомлення: стінний годинник стрибнув, монотонний — ні.
                         s.now += (next(600) as i64 + 60) * SEC;
+                        // Прострочений таймер збирача спрацьовує одразу після пробудження.
+                        s.t.on_tick(s.now, s.mono, TZ, s.last_input);
                     }
                     _ => s.work((next(90) as i64 + 1) * SEC),
+                }
+                // Лічильник у віджеті не відкочується. Виняток — до 2 с, коли вікно заднім числом
+                // виявилося у винятках: такий час справді не рахується.
+                {
+                    let day = local_day(s.now, TZ);
+                    let ds = day_start_utc(day, TZ);
+                    let shown = db.active_ms_between(ds, ds + DAY).unwrap() + s.t.unflushed_active_ms(s.now, ds, last_flush)
+                        - s.t.quiet_ms(s.now, s.last_input, ds);
+                    if let Some((d, before)) = shown_before {
+                        if d == day {
+                            assert!(shown >= before - 2 * SEC, "seed {seed}: лічильник відкотився з {before} до {shown} мс");
+                        }
+                    }
+                    shown_before = Some((day, shown));
                 }
                 // Пакет кожні ~15 с, як у збирача.
                 if s.now - last_flush >= 15 * SEC || next(5) == 0 {

@@ -459,10 +459,17 @@ impl App {
     /// Скільки мс тому було чуже введення — лише читає, нічого не змінює в обліку (для кота).
     fn input_ago(&self) -> i64 {
         let now = win::now_ms();
+        now - self.last_foreign_input(now)
+    }
+
+    /// Остання мить чужого введення, лише читання (для показу й кота).
+    fn last_foreign_input(&self, now: i64) -> i64 {
         let li = win::last_input_ms(now);
-        let last =
-            if li > self.own_input_ms + OWN_INPUT_SLACK_MS { li.max(self.foreign_input_ms) } else { self.foreign_input_ms };
-        now - last
+        if li > self.own_input_ms + OWN_INPUT_SLACK_MS {
+            li.max(self.foreign_input_ms)
+        } else {
+            self.foreign_input_ms
+        }
     }
 
     fn effective_last_input(&mut self, now: i64) -> i64 {
@@ -962,8 +969,13 @@ impl App {
         self.refresh_ui(false);
     }
 
+    /// Активний час сьогодні для віджета, трею й меню. Хвилини після останнього введення
+    /// не показуються, поки людина не повернеться (`Tracker::quiet_ms`): так лічильник
+    /// стоїть без введення й ніколи не відкочується, коли спрацьовує поріг неактивності.
+    /// У БД записується все як раніше.
     fn today_active_ms(&self, now: i64) -> i64 {
-        self.db_today_active + self.tracker.unflushed_active_ms(now, self.today_start, self.last_flush)
+        let quiet = self.tracker.quiet_ms(now, self.last_foreign_input(now), self.today_start);
+        self.db_today_active + self.tracker.unflushed_active_ms(now, self.today_start, self.last_flush) - quiet
     }
 
     /// Категорія поточного вікна: назва, колір, іконка.
