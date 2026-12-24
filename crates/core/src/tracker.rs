@@ -68,6 +68,8 @@ pub struct Tracker {
     closed: Vec<Segment>,
     last_tick_wall: i64,
     last_tick_mono: i64,
+    /// Остання межа відрізків (закриття чи відкриття): раніше за неї нічого вже не переписуємо.
+    edge: i64,
 }
 
 impl Tracker {
@@ -86,6 +88,7 @@ impl Tracker {
             closed: Vec::new(),
             last_tick_wall: now,
             last_tick_mono: mono,
+            edge: now,
         };
         if t.paused {
             t.open_plain(now, Kind::Paused);
@@ -159,6 +162,10 @@ impl Tracker {
         if self.kind() != Kind::Active {
             return;
         }
+        // Заголовок міг змінитися ще до повернення з неактивності, блокування чи паузи,
+        // а збирач чекав, поки він устоїться: новий відрізок не може початися раніше
+        // за останню межу, інакше той самий час порахується двічі.
+        let at = at.max(self.edge);
         let want = if self.cfg.store_titles { self.fg.as_ref().and_then(|f| f.title.clone()) } else { None };
         let changed = match &self.cur {
             Some(c) => excluded || c.title != want,
@@ -178,11 +185,9 @@ impl Tracker {
             Kind::Active => {
                 let meeting = self.fg.as_ref().is_some_and(|f| f.meeting);
                 if !meeting && now - last_input >= self.cfg.idle_ms {
-                    // Неактивність почалася в момент останнього введення.
-                    let start = match &self.cur {
-                        Some(c) => last_input.max(c.start_ms),
-                        None => last_input,
-                    };
+                    // Неактивність почалася в момент останнього введення, але не раніше
+                    // за останню межу (інакше перекриє вже записаний відрізок).
+                    let start = last_input.max(self.edge);
                     self.close_cur(start);
                     self.idle_since = Some(start);
                     self.open_plain(start, Kind::Idle);
@@ -248,6 +253,7 @@ impl Tracker {
         self.tz = tz;
         self.last_tick_wall = now;
         self.last_tick_mono = mono;
+        self.edge = self.edge.min(now);
         self.reopen(now, kind, Reason::Split);
     }
 
@@ -258,7 +264,7 @@ impl Tracker {
         let dmono = mono - self.last_tick_mono;
         if !self.suspended && dwall - dmono > self.cfg.sleep_gap_ms {
             // Система спала, а повідомлення про сон не прийшло.
-            let gap_start = (self.last_tick_wall + dmono.max(0)).max(self.cur_start());
+            let gap_start = (self.last_tick_wall + dmono.max(0)).max(self.edge);
             let kind = self.kind();
             self.close_cur(gap_start);
             self.carry = None;
@@ -339,9 +345,13 @@ impl Tracker {
         self.closed = closed;
     }
 
-    /// Активний час у [day_start, now], якого ще немає в БД.
+    /// Поправка до активного часу в БД за [day_start, now]: те, чого там ще немає.
     /// `last_flush` — коли востаннє писали (відкритий рядок у БД має end = last_flush).
+    /// Може бути від'ємною: якщо неактивність або зміну заголовка визначено заднім числом,
+    /// рядок у БД довший за справжній відрізок, і віджет має показати менше вже зараз,
+    /// а не стрибнути назад після наступного пакета.
     pub fn unflushed_active_ms(&self, now: i64, day_start: i64, last_flush: i64) -> i64 {
+        let span = |a: i64, b: i64| (b - a.max(day_start)).max(0);
         let cur = self.cur.iter().map(|c| {
             let mut c = c.clone();
             c.end_ms = now;
@@ -353,8 +363,12 @@ impl Tracker {
             .chain(cur)
             .filter(|s| s.kind == Kind::Active)
             .map(|s| {
-                let from = if s.id.is_some() { s.start_ms.max(last_flush) } else { s.start_ms };
-                (s.end_ms - from.max(day_start)).max(0)
+                let real = span(s.start_ms, s.end_ms);
+                if s.id.is_some() {
+                    real - span(s.start_ms, last_flush)
+                } else {
+                    real
+                }
             })
             .sum()
     }
@@ -395,6 +409,7 @@ impl Tracker {
             rest.id = None;
             rest.start_ms = boundary;
             rest.reason = Reason::Split;
+            self.edge = self.edge.max(boundary);
             self.closed.push(piece);
             self.cur = Some(rest);
         }
@@ -402,8 +417,12 @@ impl Tracker {
 
     fn close_cur(&mut self, at: i64) {
         self.split_cur_at_midnights(at);
-        let Some(mut s) = self.cur.take() else { return };
+        let Some(mut s) = self.cur.take() else {
+            self.edge = self.edge.max(at);
+            return;
+        };
         s.end_ms = at.max(s.start_ms);
+        self.edge = s.end_ms;
         if s.kind == Kind::Active && s.id.is_none() && s.dur() < self.cfg.min_segment_ms {
             // Короткий відрізок не зберігаємо: його час і «перемикання» успадкує наступний.
             let reason = match self.carry {
@@ -422,6 +441,7 @@ impl Tracker {
 
     fn open_plain(&mut self, at: i64, kind: Kind) {
         self.carry = None;
+        self.edge = at;
         self.cur = Some(Segment {
             id: None,
             start_ms: at,
@@ -438,6 +458,7 @@ impl Tracker {
         let carry = self.carry.take();
         let Some(fg) = self.fg.as_ref() else { return };
         if fg.excluded {
+            self.edge = self.edge.max(at);
             return;
         }
         let title = if self.cfg.store_titles { fg.title.clone() } else { None };
@@ -458,10 +479,12 @@ impl Tracker {
             };
             if let Some(mut s) = self.closed.pop_if(same) {
                 s.end_ms = at;
+                self.edge = s.start_ms;
                 self.cur = Some(s);
                 return;
             }
         }
+        self.edge = start;
         self.cur = Some(Segment {
             id: None,
             start_ms: start,
@@ -478,7 +501,7 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::{day_start_utc, local_day, parse_date, HOUR, MIN, SEC};
+    use crate::time::{day_start_utc, local_day, parse_date, DAY, HOUR, MIN, SEC};
 
     const TZ: i32 = 120; // Київ взимку
 
@@ -873,6 +896,125 @@ mod tests {
         let flushed = s.now;
         s.work(20 * SEC);
         assert_eq!(s.t.unflushed_active_ms(s.now, 0, flushed), 20 * SEC);
+    }
+
+    #[test]
+    fn title_changed_while_idle_does_not_count_twice() {
+        let mut s = Sim::new();
+        s.fg("chrome.exe", "a");
+        s.work(MIN);
+        s.wait(5 * MIN); // неактивність з 1-ї хвилини
+        let changed = s.now; // заголовок змінився, збирач чекає, поки устоїться
+        s.now += 500;
+        s.last_input = s.now; // людина повернулася
+        s.work(10 * SEC);
+        s.t.on_title(changed, Some("b".into()), false, false);
+        s.work(MIN);
+        let out = s.finish();
+        for w in out.windows(2) {
+            assert_eq!(w[0].end_ms, w[1].start_ms, "{:?}", summary(&out));
+        }
+        let active: i64 = out.iter().filter(|x| x.kind == Kind::Active).map(|x| x.dur()).sum();
+        assert_eq!(active, 2 * MIN); // хвилина до неактивності й хвилина після повернення
+    }
+
+    /// Те, що показує віджет (БД на момент останнього пакета + ще не записане), має збігатися
+    /// з тим, що ляже в БД; відрізки мають покривати весь час без дір і перекриттів.
+    /// Випадкова послідовність: перемикання, швидкі Alt+Tab, заголовки, винятки, неактивність,
+    /// блокування, пауза, сон без повідомлення, північ.
+    #[test]
+    fn widget_total_matches_db_on_random_day() {
+        use crate::db::Db;
+        for seed in 1..=40u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = move |n: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % n
+            };
+            let mut db = Db::open_memory().unwrap();
+            let mut s = Sim::new();
+            s.now += 14 * HOUR + 30 * MIN; // 23:30, щоб перейти через північ
+            s.last_input = s.now;
+            s.t = Tracker::new(TrackerConfig::default(), s.now, 0, TZ, None);
+            let start = s.now;
+            let mut last_flush = s.now;
+            let mut had_excluded = false;
+            let mut last_fg = s.now; // збирач скидає очікування заголовка при перемиканні вікна
+            let apps = ["WINWORD.EXE", "chrome.exe", "EXCEL.EXE", "explorer.exe"];
+            for _ in 0..600 {
+                match next(12) {
+                    0..=2 => {
+                        let exe = apps[next(4) as usize];
+                        s.fg(exe, &format!("t{}", next(3)));
+                        last_fg = s.now;
+                    }
+                    3 => {
+                        // Швидкий погляд в інше вікно й назад.
+                        let back = s.t.foreground().cloned();
+                        s.fg("explorer.exe", "Перемикання завдань");
+                        s.now += next(900) as i64;
+                        if let Some(b) = back {
+                            s.last_input = s.now;
+                            s.t.on_foreground(s.now, b);
+                        }
+                        last_fg = s.now;
+                    }
+                    4 => {
+                        let t = Some(format!("t{}", next(3)));
+                        let ex = next(10) == 0;
+                        had_excluded |= ex;
+                        let at = (s.now - next(2000) as i64).max(last_fg);
+                        s.t.on_title(at, t, ex, false);
+                        last_fg = s.now;
+                    }
+                    5 => s.wait((next(300) as i64 + 1) * SEC),
+                    6 => {
+                        s.t.on_lock(s.now);
+                        s.wait((next(120) as i64 + 1) * SEC);
+                        s.t.on_unlock(s.now);
+                        s.last_input = s.now;
+                    }
+                    7 => {
+                        if s.t.is_paused() {
+                            s.t.unpause(s.now);
+                        } else {
+                            s.t.pause(s.now);
+                        }
+                    }
+                    8 if next(20) == 0 => {
+                        // Сон без повідомлення: стінний годинник стрибнув, монотонний — ні.
+                        s.now += (next(600) as i64 + 60) * SEC;
+                    }
+                    _ => s.work((next(90) as i64 + 1) * SEC),
+                }
+                // Пакет кожні ~15 с, як у збирача.
+                if s.now - last_flush >= 15 * SEC || next(5) == 0 {
+                    let day = local_day(s.now, TZ);
+                    let ds = day_start_utc(day, TZ);
+                    let shown = db.active_ms_between(ds, ds + DAY).unwrap() + s.t.unflushed_active_ms(s.now, ds, last_flush);
+                    let b = s.t.take_flush(s.now);
+                    let id = db.write_batch(&b.closed, b.open.as_ref(), &[]).unwrap();
+                    s.t.set_open_id(id);
+                    last_flush = s.now;
+                    let stored = db.active_ms_between(ds, ds + DAY).unwrap();
+                    assert_eq!(shown, stored, "seed {seed}: віджет показав {shown} мс, у БД {stored} мс");
+                }
+            }
+            s.t.shutdown(s.now);
+            let b = s.t.take_flush(s.now);
+            db.write_batch(&b.closed, None, &[]).unwrap();
+            let segs = db.segments_overlapping(0, i64::MAX).unwrap();
+            let mut end = start;
+            for x in &segs {
+                assert!(x.start_ms >= end, "seed {seed}: перекриття {x:?}");
+                // Діра можлива лише там, де було вікно з винятків.
+                assert!(had_excluded || x.start_ms == end, "seed {seed}: діра {} мс перед {x:?}", x.start_ms - end);
+                end = x.end_ms;
+            }
+            assert!(end <= s.now);
+        }
     }
 
     #[test]
